@@ -1,0 +1,328 @@
+"""
+SFT (Supervised Fine-Tuning) — 사전학습 모델에 "질문에 답하는 형식"을 얹는다
+
+    .venv/bin/python -u src/train_sft.py \
+        --init runs/04_260901_pre-trained_6.1M/best.pt \
+        --run 05_260901_sft_6.3M
+
+────────────────────────────────────────────────────────────────
+사전학습과 다른 점은 사실상 하나 — loss masking
+────────────────────────────────────────────────────────────────
+  사전학습:  모든 토큰에 loss
+  SFT:       **답변 토큰에만** loss
+
+질문에도 loss를 걸면 모델이 "질문을 생성하는 법"을 배운다.
+우리가 원하는 건 질문이 주어졌을 때 답하는 것이다.
+
+시퀀스 형식:
+    <|user|> 질문토큰 <|assistant|> 답변토큰 <|endoftext|>
+    [--------- 마스킹 ---------][------- loss 계산 -------]
+
+────────────────────────────────────────────────────────────────
+모델을 두 군데 늘려야 한다
+────────────────────────────────────────────────────────────────
+① **vocab 5,366 -> 5,368** (`<|user|>`, `<|assistant|>` 추가)
+   새 토큰은 **맨 뒤에** 붙인다. 기존 id가 하나라도 밀리면
+   사전학습된 임베딩이 통째로 어긋난다.
+
+② **pos_emb 128 -> 512**
+   SFT 답변이 중앙값 306토큰이라 128로는 쌍의 18.6%만 담긴다. 512면 96.2%.
+
+   0~127행은 **그대로 둔다.** 사전학습에서는 창이 임의 위치에서 시작해
+   128개 위치가 모두 동등하게 학습되지만, SFT는 **매 예제가 위치 0에서 시작**하므로
+   앞쪽 위치가 가장 많이 쓰인다. 이미 잘 학습된 것을 보간으로 늘려 훼손하면 손해다.
+   128~511행만 새로 만들고 SFT 중에 학습시킨다.
+"""
+import argparse
+import json
+import math
+import os
+import random
+import sys
+import time
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from bpe import BPE                                            # noqa: E402
+from progress import Progress                                  # noqa: E402
+from train_gpt import GPT                                      # noqa: E402
+
+USER, ASSIST = "<|user|>", "<|assistant|>"
+IGNORE = -100
+
+
+# ─────────────────────────────────────────── 모델 확장
+def grow_vocab(model, n_new):
+    """임베딩 표 뒤에 행을 추가한다. weight tying이라 출력층도 함께 커진다."""
+    emb = model.tok_emb.weight.data
+    V, C = emb.shape
+    new = torch.empty(V + n_new, C, dtype=emb.dtype, device=emb.device)
+    new[:V] = emb
+    new[V:].normal_(0.0, 0.02)
+    model.tok_emb = nn.Embedding(V + n_new, C).to(emb.device)
+    model.tok_emb.weight.data = new
+
+    has_bias = model.head.bias is not None
+    bias = model.head.bias.data.clone() if has_bias else None
+    model.head = nn.Linear(C, V + n_new, bias=has_bias).to(emb.device)
+    model.head.weight = model.tok_emb.weight              # 다시 묶는다
+    if has_bias:
+        model.head.bias.data[:V] = bias
+        model.head.bias.data[V:] = 0.0
+    return model
+
+
+def grow_positions(model, new_T):
+    """위치 임베딩을 늘린다. 학습된 0~T-1행은 보존하고 뒤만 새로 만든다."""
+    pos = model.pos_emb.weight.data
+    T, C = pos.shape
+    if new_T <= T:
+        return model
+    new = torch.empty(new_T, C, dtype=pos.dtype, device=pos.device)
+    new[:T] = pos
+    # 마지막 학습된 행 주변에서 출발시킨다. 무작위보다 초반이 안정적이고,
+    # 전부 같은 값이면 먼 위치를 구분 못 하므로 잡음을 섞는다.
+    new[T:] = pos[-1].unsqueeze(0) + 0.02 * torch.randn(new_T - T, C, device=pos.device)
+    model.pos_emb = nn.Embedding(new_T, C).to(pos.device)
+    model.pos_emb.weight.data = new
+    model.block_size = new_T
+    for blk in model.blocks:                              # causal mask도 키운다
+        for h in blk.attn.heads:
+            h.register_buffer('tril', torch.tril(torch.ones(new_T, new_T, device=pos.device)))
+    return model
+
+
+# ─────────────────────────────────────────── 데이터
+def build(pairs, tok, uid, aid, eot, block, verbose=True):
+    """(x, y) 배열을 만든다. y의 마스킹된 자리는 IGNORE."""
+    X, Y, skipped = [], [], 0
+    for p in pairs:
+        q = tok.encode(p['question'])
+        a = tok.encode(p['answer'])
+        ids = [uid] + q + [aid] + a + [eot]
+        if len(ids) > block + 1:
+            skipped += 1
+            continue
+        # 답변 토큰 + eot 에만 loss
+        n_head = 1 + len(q) + 1                            # <|user|> + 질문 + <|assistant|>
+        tgt = [IGNORE] * n_head + a + [eot]
+        x = ids[:-1]
+        y = tgt[1:]                                        # 한 칸 밀기
+        assert len(x) == len(y)
+        pad = block - len(x)
+        X.append(np.array(x + [eot] * pad, dtype=np.int32))
+        Y.append(np.array(y + [IGNORE] * pad, dtype=np.int32))
+    if verbose:
+        print("  {:,}쌍 사용 / {:,}쌍 제외 (block {} 초과)".format(len(X), skipped, block))
+    return np.stack(X), np.stack(Y)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--init', required=True, help='사전학습 체크포인트')
+    p.add_argument('--run', required=True)
+    p.add_argument('--data', nargs='+', default=['data/sft/sft_pairs.jsonl'],
+                   help='여러 개 주면 합친다 (예: 일반 SFT + 정체성)')
+    p.add_argument('--block-size', type=int, default=512)
+    p.add_argument('--batch-size', type=int, default=12)
+    p.add_argument('--epochs', type=float, default=3.0)
+    p.add_argument('--lr', type=float, default=3e-5, help='사전학습의 1/10')
+    p.add_argument('--min-lr', type=float, default=3e-6)
+    p.add_argument('--warmup', type=int, default=100)
+    p.add_argument('--dropout', type=float, default=0.0)
+    p.add_argument('--eval-interval', type=int, default=200)
+    p.add_argument('--eval-iters', type=int, default=20)
+    p.add_argument('--n-val', type=int, default=500)
+    p.add_argument('--patience', type=int, default=5)
+    p.add_argument('--resume', action='store_true')
+    p.add_argument('--progress', default='auto',
+                   choices=['auto', 'bar', 'plain', 'off'])
+    a = p.parse_args()
+
+    device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+    OUT = 'runs/{}'.format(a.run)
+    os.makedirs(OUT, exist_ok=True)
+
+    # ── 사전학습 모델
+    print("사전학습 체크포인트 로딩: {}".format(a.init))
+    ck = torch.load(a.init, map_location=device, weights_only=False)
+    meta = ck['tokenizer']
+    tok = BPE([tuple(m) for m in meta['merges']], list(meta['vocab']))
+    cpt = ck.get('chars_per_token', 1.0)
+    model = GPT(ck['cfg'], drop=a.dropout).to(device)
+    model.load_state_dict(ck['model'])
+    print("  {:.2f}M · vocab {:,} · block {} · val {:.4f}".format(
+        sum(q.numel() for q in model.parameters()) / 1e6,
+        ck['cfg']['vocab_size'], ck['cfg']['block_size'], ck.get('val', float('nan'))))
+
+    # ── 확장 ①: 특수 토큰
+    uid, aid = len(tok.vocab), len(tok.vocab) + 1
+    tok.vocab = list(tok.vocab) + [USER, ASSIST]
+    tok.stoi = {t: i for i, t in enumerate(tok.vocab)}
+    model = grow_vocab(model, 2)
+    print("  vocab {:,} -> {:,}  ({}={}, {}={})".format(
+        uid, len(tok.vocab), USER, uid, ASSIST, aid))
+
+    # ── 확장 ②: 위치
+    old_T = ck['cfg']['block_size']
+    if a.block_size > old_T:
+        model = grow_positions(model, a.block_size)
+        print("  pos_emb {} -> {}  (0~{}행 보존, {}~{}행 신규)".format(
+            old_T, a.block_size, old_T - 1, old_T, a.block_size - 1))
+    cfg = dict(ck['cfg'])
+    cfg['vocab_size'] = len(tok.vocab)
+    cfg['block_size'] = a.block_size
+    n_params = sum(q.numel() for q in model.parameters())
+
+    # ── 데이터
+    print("\n데이터 로딩...", flush=True)
+    pairs = []
+    for path in a.data:
+        got = [json.loads(l) for l in open(path, encoding='utf-8') if l.strip()]
+        pairs += got
+        print("  {} : {:,}쌍".format(path, len(got)))
+    random.Random(1337).shuffle(pairs)
+    if len(a.data) > 1:
+        import collections
+        c = collections.Counter(p.get('source', '?') for p in pairs)
+        print("  출처 비중: {}".format(
+            {k: "{:.2f}%".format(v / len(pairs) * 100) for k, v in c.most_common()}))
+    val_pairs, train_pairs = pairs[:a.n_val], pairs[a.n_val:]
+    Xtr, Ytr = build(train_pairs, tok, uid, aid, tok.eot_id, a.block_size)
+    Xva, Yva = build(val_pairs, tok, uid, aid, tok.eot_id, a.block_size, verbose=False)
+    n_loss = int((Ytr != IGNORE).sum())
+    print("  train {:,}쌍 / val {:,}쌍".format(len(Xtr), len(Xva)))
+    print("  처리 토큰 {:,} · **학습 토큰 {:,}** ({:.0f}%가 답변)".format(
+        Xtr.size, n_loss, n_loss / Xtr.size * 100))
+
+    steps_per_epoch = max(1, len(Xtr) // a.batch_size)
+    max_iters = int(a.epochs * steps_per_epoch)
+    max_iters = int(math.ceil(max_iters / a.eval_interval) * a.eval_interval)
+    print("  {:,} 스텝 ({:.1f} epoch)\n".format(max_iters, max_iters / steps_per_epoch))
+
+    def get_batch(split):
+        X, Y = (Xtr, Ytr) if split == 'train' else (Xva, Yva)
+        ix = np.random.randint(len(X), size=a.batch_size)
+        return (torch.from_numpy(X[ix].astype(np.int64)).to(device),
+                torch.from_numpy(Y[ix].astype(np.int64)).to(device))
+
+    def loss_on(xb, yb):
+        logits, _ = model(xb)
+        return F.cross_entropy(logits.view(-1, logits.size(-1)),
+                               yb.view(-1), ignore_index=IGNORE)
+
+    decay = [q for q in model.parameters() if q.dim() >= 2]
+    nodecay = [q for q in model.parameters() if q.dim() < 2]
+    opt = torch.optim.AdamW([{'params': decay, 'weight_decay': 0.1},
+                             {'params': nodecay, 'weight_decay': 0.0}],
+                            lr=a.lr, betas=(0.9, 0.95))
+
+    start_iter, best, bad = 0, 1e9, 0
+    if a.resume and os.path.exists('{}/last.pt'.format(OUT)):
+        r = torch.load('{}/last.pt'.format(OUT), map_location=device, weights_only=False)
+        model.load_state_dict(r['model']); opt.load_state_dict(r['optimizer'])
+        start_iter, best = r['iter'] + 1, r['best_val']
+        print("재개: step {}부터 (best {:.4f})\n".format(start_iter, best))
+
+    print("모델 {:.2f}M · block {} · lr {} -> {} · {}".format(
+        n_params / 1e6, a.block_size, a.lr, a.min_lr, device))
+    print("=" * 76)
+
+    @torch.no_grad()
+    def evaluate():
+        model.eval(); out = {}
+        for s in ['train', 'val']:
+            L = torch.zeros(a.eval_iters)
+            for k in range(a.eval_iters):
+                L[k] = loss_on(*get_batch(s)).item()
+            out[s] = L.mean().item()
+        model.train(); return out
+
+    @torch.no_grad()
+    def answer(q, n=150, temp=0.7):
+        ids = [uid] + tok.encode(q) + [aid]
+        idx = torch.tensor([ids], device=device)
+        model.eval()
+        for _ in range(n):
+            logits, _ = model(idx[:, -a.block_size:])
+            logits = logits[:, -1, :] / temp
+            v, _ = torch.topk(logits, 50)
+            logits[logits < v[:, [-1]]] = -float('inf')
+            nxt = torch.multinomial(F.softmax(logits, -1), 1)
+            idx = torch.cat((idx, nxt), 1)
+            if nxt.item() == tok.eot_id:
+                break
+        model.train()
+        return tok.decode(idx[0].tolist()[len(ids):]).replace('<|endoftext|>', '')
+
+    def lr_at(i):
+        if i < a.warmup:
+            return a.lr * i / a.warmup
+        r = (i - a.warmup) / max(1, max_iters - a.warmup)
+        return a.min_lr + 0.5 * (a.lr - a.min_lr) * (1 + math.cos(math.pi * r))
+
+    base = dict(cfg=cfg, chars_per_token=cpt,
+                tokenizer={'kind': 'bpe', 'merges': tok.merges, 'vocab': tok.vocab},
+                special={'user': uid, 'assistant': aid, 'eot': tok.eot_id})
+    hist, t0, ema = [], time.time(), None
+    bar = Progress(max_iters, mode=a.progress)
+    logf = open('{}/train.log'.format(OUT), 'a', encoding='utf-8')
+
+    def say(t):
+        bar.write(t); logf.write(t + "\n"); logf.flush()
+
+    say("# {} · {} · SFT · {:.2f}M · block {} · {:,}스텝".format(
+        time.strftime("%Y-%m-%d %H:%M"), a.run, n_params / 1e6, a.block_size, max_iters))
+
+    PROBE = "빛의 속도는 얼마인가요?"
+    for it in range(start_iter, max_iters + 1):
+        lr = lr_at(it)
+        for g in opt.param_groups:
+            g['lr'] = lr
+
+        if it % a.eval_interval == 0:
+            L = evaluate()
+            hist.append((it, L['train'], L['val']))
+            say("\nstep {:>5}  train {:.4f}  val {:.4f}  격차 {:+.4f}  {:.1f}분".format(
+                it, L['train'], L['val'], L['val'] - L['train'], (time.time() - t0) / 60))
+            say("  Q: {}\n  A: {}".format(PROBE, repr(answer(PROBE))))
+            torch.save({**base, 'model': model.state_dict(), 'optimizer': opt.state_dict(),
+                        'iter': it, 'best_val': best}, '{}/last.pt'.format(OUT))
+            if L['val'] < best:
+                best, bad = L['val'], 0
+                torch.save({**base, 'model': model.state_dict(), 'val': best, 'iter': it},
+                           '{}/best.pt'.format(OUT))
+            else:
+                bad += 1
+                if bad >= a.patience:
+                    say("\n[early stop] val {}회 연속 개선 없음".format(a.patience))
+                    break
+
+        if it >= max_iters:
+            break
+        xb, yb = get_batch('train')
+        loss = loss_on(xb, yb)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        ema = loss.item() if ema is None else 0.98 * ema + 0.02 * loss.item()
+        bar.update(it + 1, loss="{:.3f}".format(ema), lr="{:.1e}".format(lr),
+                   ep="{:.2f}".format((it + 1) / steps_per_epoch))
+
+    bar.close()
+    say("=" * 76)
+    say("완료 · best val {:.4f} · {:.1f}분".format(best, (time.time() - t0) / 60))
+    say("\n=== 질문 응답 ===")
+    for q in ["빛의 속도는 얼마인가요?", "블랙홀이 무엇인가요?",
+              "한국의 수도는 어디야?", "물리학이 다른 학문과 어떻게 다른가요?"]:
+        say("\nQ: {}\nA: {}".format(q, answer(q, 200)))
+    logf.close()
+
+
+if __name__ == '__main__':
+    main()

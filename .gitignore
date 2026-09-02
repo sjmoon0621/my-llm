@@ -1,0 +1,24 @@
+# ── 가상환경 · 외부 저장소
+.venv/
+external/
+
+# ── 데이터 (38GB)
+data/
+
+# ── 모델 산출물 (체크포인트 28~125MB, GGUF 32MB)
+*.pt
+*.gguf
+*.npy
+*.bin
+
+# ── 작업 로그 (재생성 가능)
+#    runs/*/train.log 는 실험 기록이므로 포함한다
+/*.log
+
+# ── 파생 산출물 (study_note/*.md 에서 생성. 필요하면 이 줄만 지우면 됨)
+study_note/pdfs/
+
+# ── 기타
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,25 @@
+[cooldown] batch 150 reached, sleeping 611s
+[cooldown] batch 150 reached, sleeping 600s
+[cooldown] batch 150 reached, sleeping 602s
+[cooldown] batch 150 reached, sleeping 621s
+[abort] lecture: possible block at total=713: https://www.clien.net/service/board/lecture/2657068
+[done] clien/lecture: +657 posts (29->716 known), 713 reqs total, 4061s -> /Users/munseongjin/Desktop/Claude/my-llm/data/raw/clien/lecture.jsonl
+[cooldown] batch 150 reached, sleeping 630s
+[cooldown] batch 150 reached, sleeping 604s
+[cooldown] batch 150 reached, sleeping 626s
+[cooldown] batch 150 reached, sleeping 629s
+[cooldown] batch 150 reached, sleeping 621s
+[cooldown] batch 150 reached, sleeping 621s
+[done] clien/use: +800 posts (31->836 known), 1547 reqs total, 5653s -> /Users/munseongjin/Desktop/Claude/my-llm/data/raw/clien/use.jsonl
+[cooldown] batch 150 reached, sleeping 605s
+[abort] kin: possible block at total=1693: https://www.clien.net/service/board/kin/19050837
+[done] clien/kin: +93 posts (24->163 known), 1693 reqs total, 938s -> /Users/munseongjin/Desktop/Claude/my-llm/data/raw/clien/kin.jsonl
+[cooldown] batch 150 reached, sleeping 608s
+[cooldown] batch 150 reached, sleeping 627s
+[cooldown] batch 150 reached, sleeping 627s
+[cooldown] batch 150 reached, sleeping 609s
+[cooldown] batch 150 reached, sleeping 622s
+[cooldown] batch 150 reached, sleeping 625s
+[cooldown] batch 150 reached, sleeping 607s
+[cooldown] batch 150 reached, sleeping 600s
+[done] clien/park: +800 posts (8->1163 known), 2888 reqs total, 7637s -> /Users/munseongjin/Desktop/Claude/my-llm/data/raw/clien/park.jsonl

@@ -1,0 +1,38 @@
+[cooldown] 150건 도달, 602초 대기
+[cooldown] 150건 도달, 603초 대기
+[cooldown] 150건 도달, 606초 대기
+[cooldown] 150건 도달, 620초 대기
+[cooldown] 150건 도달, 630초 대기
+[cooldown] 150건 도달, 603초 대기
+[cooldown] 150건 도달, 604초 대기
+[cooldown] 150건 도달, 619초 대기
+[cooldown] 150건 도달, 615초 대기
+[retry 1/3] ConnectionError → 5초 후 재시도: https://www.clien.net/service/board/kin/17910553
+[retry 1/3] ConnectionError → 5초 후 재시도: https://www.clien.net/service/board/kin/17910574
+[retry 2/3] ReadTimeout → 10초 후 재시도: https://www.clien.net/service/board/kin/17910574
+[retry 3/3] ReadTimeout → 20초 후 재시도: https://www.clien.net/service/board/kin/17910574
+[건너뜀] kin/17910574: 3회 재시도 실패 (ReadTimeout): https://www.clien.net/service/board/kin/17910574
+[cooldown] 150건 도달, 608초 대기
+[cooldown] 150건 도달, 625초 대기
+[cooldown] 150건 도달, 613초 대기
+[cooldown] 150건 도달, 607초 대기
+[cooldown] 150건 도달, 622초 대기
+[cooldown] 150건 도달, 615초 대기
+[cooldown] 150건 도달, 616초 대기
+[cooldown] 150건 도달, 610초 대기
+[cooldown] 150건 도달, 615초 대기
+[cooldown] 150건 도달, 608초 대기
+[cooldown] 150건 도달, 602초 대기
+[cooldown] 150건 도달, 622초 대기
+[cooldown] 150건 도달, 624초 대기
+[cooldown] 150건 도달, 621초 대기
+[cooldown] 150건 도달, 619초 대기
+[cooldown] 150건 도달, 611초 대기
+[cooldown] 150건 도달, 620초 대기
+[cooldown] 150건 도달, 620초 대기
+[cooldown] 150건 도달, 605초 대기
+[cooldown] 150건 도달, 623초 대기
+[cooldown] 150건 도달, 614초 대기
+[cooldown] 150건 도달, 615초 대기
+[cooldown] 150건 도달, 621초 대기
+[done] clien/kin: +800 posts (117->4845 known), 4905 reqs total, 37891s -> /Users/munseongjin/Desktop/Claude/my-llm/data/raw/clien/kin.jsonl

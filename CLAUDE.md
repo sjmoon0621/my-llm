@@ -1,0 +1,96 @@
+# my-llm
+
+Karpathy 스타일로 GPT를 밑바닥부터 이해하고, 원하는 데이터로 소형 모델을 훈련하는 개인 프로젝트.
+
+## 목표
+
+두 축이 병렬로 굴러가야 한다.
+
+1. **원리 학습**: LLM(트랜스포머·attention·훈련·샘플링)을 코드 한 줄 한 줄 이해. 블랙박스 API 소비자가 아니라, "왜 이 텐서가 이 모양인가"를 답할 수 있는 상태가 목표.
+2. **자체 훈련**: 원하는 도메인 데이터(예: 한국어 물리 노트, 개인 위키, 특정 저자 텍스트)로 소형 GPT를 처음부터 사전학습(pre-train)해서 그럴싸한 생성물을 뽑아낸다.
+
+**확정된 로드맵·설계 스펙·지출 계획은** [notes/07-roadmap-v2.md](notes/07-roadmap-v2.md) **참고**. 새 세션 시작 시 이 문서 먼저 읽을 것.
+(notes/00은 계산 오류로 폐기됨 — 역사 기록용)
+
+## 접근
+
+Karpathy 계열 3단 로켓:
+
+- **읽기용**: [karpathy/minGPT](https://github.com/karpathy/minGPT) — 300줄, 3파일. 아키텍처가 한눈에 들어옴.
+- **훈련용**: [karpathy/nanoGPT](https://github.com/karpathy/nanoGPT) — 데이터 준비·학습·샘플링 파이프라인 완비. 이걸로 실제 훈련한다.
+- **강의**: [Karpathy Neural Networks: Zero to Hero](https://www.youtube.com/playlist?list=PLAqhIrjkxbuWI23v9cThsA9GvCAUhRvKZ) 시리즈 병행. 특히 "Let's build GPT: from scratch" 편은 minGPT 코드와 1:1 매칭.
+
+## 환경
+
+- **하드웨어**: MacBook Air M1 (통합메모리 제한). GPU 없음 → PyTorch **MPS** 백엔드로 Apple Silicon 가속.
+- **파이썬**: 프로젝트 로컬 `.venv` 사용 (허브 규칙: venv/가상환경 안 옮김).
+- **주요 의존성**: `torch` (MPS 지원 stable), `numpy`, `tiktoken` (선택), `sentencepiece` (한국어 시 유용).
+- **모델 상한선**: 파라미터 ~30M, block_size ~512, 데이터 100MB 이하가 현실적. 그 이상은 스왑 폭발.
+
+## 작업 규칙
+
+- **개념 → 코드 → 실험** 순서. 개념 이해 없이 하이퍼파라미터 스위핑하지 말 것.
+- 새 기법(attention 변형, positional encoding, optimizer 등)을 도입할 때는 **원 논문/문서 1문단이라도 요약**해 `notes/`에 남기고 그 아래 코드 링크.
+- 훈련 실행마다 **`runs/YYYY-MM-DD-tag/`** 폴더에 config, loss curve, sample generation을 남긴다. 실험이 늘어나도 되짚을 수 있게.
+- 훈련 세션이 길어질 것 같으면 **작은 규모(1~5분)에서 파이프라인 검증 후** 큰 세션 돌리기. M1에서 밤새 돌렸다가 새벽에 크래시 나면 데미지 큼.
+- 코드 수정 시 **왜 그렇게 바꿨는지** 커밋 메시지 또는 `notes/`에 짧게 기록. 실험 노트가 자산.
+
+## Deepseek 서브에이전트 활용
+
+허브에 등록된 `deepseek` 서브에이전트를 무거운 부수 작업에 위임:
+
+- 대용량 데이터 클리닝/토크나이징 스크립트 초안 생성
+- 논문(예: "Attention Is All You Need", "GPT-2 paper") 절 단위 요약
+- 훈련 로그 분석용 파이썬 스크립트 뽑기
+- 한국어 tokenizer 학습용 스크립트
+
+Pro 구독은 개념 이해·아키텍처 리뷰·에러 진단에 아껴 쓸 것.
+
+## 안 할 것
+
+- Hugging Face Transformers로 시작하기 (블랙박스 우회. 학습 목적 훼손). 나중 확장 단계에서만 씀.
+- LoRA/QLoRA 파인튜닝부터 시작 (pre-training을 안 겪으면 파인튜닝의 의미도 안 옴).
+- 검증 없이 GPT-2 124M 스케일 훈련 시도. M1에서 며칠 걸리고 대개 실패로 끝남.
+- 데이터셋 정의 없이 "그냥 위키 통째로" 붓기. 노이즈에 묻힘.
+
+## 폴더 구조 (초기 계획)
+
+```
+my-llm/
+├── CLAUDE.md         ← 이 파일
+├── .venv/            ← 로컬 가상환경 (gitignore)
+├── external/         ← 클론한 참고 저장소 (minGPT, nanoGPT)
+├── data/             ← 원본·전처리 데이터
+├── notes/            ← 개념 정리, 논문 요약, 실험 회고
+├── runs/             ← 훈련 실행별 산출물 (config, ckpt, samples, loss log)
+├── src/              ← 내가 직접 쓰는 코드 (config, tokenizer, loops)
+└── README.md         ← (선택) 진행 상황 요약
+```
+
+## 참고 자원
+
+- [minGPT](https://github.com/karpathy/minGPT)
+- [nanoGPT](https://github.com/karpathy/nanoGPT)
+- [microGPT gist](https://gist.github.com/karpathy/8627fe009c40f57531cb18360106ce95) — 200줄 극단 미니
+- [Zero to Hero playlist](https://www.youtube.com/playlist?list=PLAqhIrjkxbuWI23v9cThsA9GvCAUhRvKZ)
+- [Attention Is All You Need (원 논문)](https://arxiv.org/abs/1706.03762)
+- [PyTorch MPS 문서](https://pytorch.org/docs/stable/notes/mps.html)
+
+## 성공 지표 (Phase별 진입/종료 기준은 notes/00 참고)
+
+- **1개월 (Phase 1 종료)**: nanoGPT 셰익스피어 훈련 정상 수렴, minGPT 코드 8할 이상 설명 가능.
+- **2개월 (Phase 2 종료)**: 5~10M param 모델을 본인 데이터로 하룻밤 훈련해 도메인 톤 흉내 성공.
+- **3~6개월 (Phase 3)**: 확장 하드웨어(M4 mini or 클라우드) 결정 후 100M급 pre-training 완주. attention weight 시각화로 헤드 역할 관찰.
+- **선택 (Phase 4)**: 7B 모델 QLoRA 파인튜닝으로 실용 어시스턴트 시제품.
+
+## 세션 시작 체크리스트
+
+새 세션을 이 폴더에서 열면 다음 순서로 컨텍스트 파악:
+
+1. **[Decision.md](Decision.md) — 확정 사항 한 장 요약. 여기부터 읽을 것**
+2. 이 파일 (CLAUDE.md) — 규칙·환경·성공 지표
+3. [notes/07-roadmap-v2.md](notes/07-roadmap-v2.md) — 로드맵 상세, 근거, 일정
+4. `runs/` 최근 폴더 — 최근 실험 결과, 다음에 뭘 할지 힌트
+5. `notes/` 나머지 — 개념 정리, 실험 회고
+
+지출·하드웨어 결정 지점(Phase 3 진입 시) 다시 논의할 것. 그 전엔 M1 Air만으로 진행.

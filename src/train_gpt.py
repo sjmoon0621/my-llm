@@ -1,0 +1,494 @@
+"""
+한국어 GPT 훈련
+
+    # BPE + 회차 단위 (run 03~)
+    .venv/bin/python -u src/train_gpt.py --run 03_260901_pre-trained_5.8M
+
+    # char-level (run 02 방식)
+    .venv/bin/python -u src/train_gpt.py --run X \
+        --data data/cleaned/webnovel/corpus.txt --tokenizer none
+
+    # 중단된 훈련 이어서
+    .venv/bin/python -u src/train_gpt.py --run 03_260901_pre-trained_5.8M --resume
+
+run 02에서 바뀐 것:
+  1. **BPE 토크나이저** — 자/토큰 1.81, 같은 block_size로 문맥 1.8배 (src/bpe.py)
+  2. **회차 단위 데이터** — episodes.jsonl, 소설별 층화 추출로 val을 고르게
+  3. **<|endoftext|>** — 회차 사이에 삽입. 없으면 "어떤 화의 끝 다음엔
+     다른 화의 시작"이라는 없는 규칙을 학습한다
+  4. **진행 표시줄** — 터미널이면 막대, 파일이면 주기적 한 줄
+  5. **max_iters를 epoch에서 계산** + eval_interval 배수로 올림
+     (run 02는 4600 % 500 != 0 이라 마지막 100스텝이 평가되지 않았다)
+"""
+import argparse
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from bpe import BPE                                            # noqa: E402
+from progress import Progress                                  # noqa: E402
+
+
+# ─────────────────────────────────────────────────── 모델
+class Head(nn.Module):
+    """single-head self-attention — study_note/07-어텐션-2"""
+    def __init__(self, C, hs, T, drop):
+        super().__init__()
+        self.key = nn.Linear(C, hs, bias=False)
+        self.query = nn.Linear(C, hs, bias=False)
+        self.value = nn.Linear(C, hs, bias=False)
+        self.register_buffer('tril', torch.tril(torch.ones(T, T)))
+        self.drop = nn.Dropout(drop)
+
+    def forward(self, x):
+        B, T, C = x.shape
+        k, q = self.key(x), self.query(x)
+        wei = q @ k.transpose(-2, -1) * k.shape[-1] ** -0.5           # scaled
+        wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf'))  # causal
+        return self.drop(F.softmax(wei, dim=-1)) @ self.value(x)
+
+
+class MultiHead(nn.Module):
+    """study_note/08-multi-head"""
+    def __init__(self, nh, C, T, drop):
+        super().__init__()
+        self.heads = nn.ModuleList([Head(C, C // nh, T, drop) for _ in range(nh)])
+        self.proj = nn.Linear(C, C)
+        self.drop = nn.Dropout(drop)
+
+    def forward(self, x):
+        return self.drop(self.proj(torch.cat([h(x) for h in self.heads], dim=-1)))
+
+
+class FeedForward(nn.Module):
+    """study_note/10-FFN — 4배로 넓혔다 좁힌다"""
+    def __init__(self, C, drop):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(C, 4 * C), nn.GELU(),
+                                 nn.Linear(4 * C, C), nn.Dropout(drop))
+
+    def forward(self, x):
+        return self.net(x)
+
+
+class Block(nn.Module):
+    """study_note/11-residual과-layernorm — pre-norm + residual"""
+    def __init__(self, C, nh, T, drop):
+        super().__init__()
+        self.ln1, self.ln2 = nn.LayerNorm(C), nn.LayerNorm(C)
+        self.attn = MultiHead(nh, C, T, drop)
+        self.ffn = FeedForward(C, drop)
+
+    def forward(self, x):
+        x = x + self.attn(self.ln1(x))
+        return x + self.ffn(self.ln2(x))
+
+
+class GPT(nn.Module):
+    """study_note/12-GPT-전체구조"""
+    def __init__(self, cfg, drop=0.1):
+        super().__init__()
+        C, T, V, L, H = (cfg['n_embd'], cfg['block_size'], cfg['vocab_size'],
+                         cfg['n_layer'], cfg['n_head'])
+        self.block_size = T
+        self.tok_emb = nn.Embedding(V, C)
+        self.pos_emb = nn.Embedding(T, C)          # study_note/09-위치-인코딩
+        self.blocks = nn.Sequential(*[Block(C, H, T, drop) for _ in range(L)])
+        self.ln_f = nn.LayerNorm(C)
+        # head_bias: 구 체크포인트(run 01~07)는 키가 없으므로 True로 읽혀 호환된다.
+        # 새 런은 False. GPT-2·Llama·nanoGPT 모두 lm_head에 bias를 쓰지 않는다 —
+        # weight tying으로 임베딩과 묶으면 빈도 정보가 임베딩 크기에 이미 들어가
+        # bias는 중복이고, vocab만큼 파라미터를 더 쓴다.
+        # 게다가 GGUF(gpt2 아키텍처)에는 이 bias를 넣을 자리가 없어
+        # 변환 시 버려진다 -> top-1 예측 3%가 갈린다 (run 05 실측).
+        self.head = nn.Linear(C, V, bias=cfg.get('head_bias', True))
+        self.head.weight = self.tok_emb.weight     # weight tying
+        self.apply(self._init)
+
+    def _init(self, m):
+        if isinstance(m, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(m.weight, 0.0, 0.02)
+            if isinstance(m, nn.Linear) and m.bias is not None:
+                nn.init.zeros_(m.bias)
+
+    def forward(self, idx, targets=None):
+        B, T = idx.shape
+        x = self.tok_emb(idx) + self.pos_emb(torch.arange(T, device=idx.device))
+        logits = self.head(self.ln_f(self.blocks(x)))
+        if targets is None:
+            return logits, None
+        return logits, F.cross_entropy(logits.view(B * T, -1), targets.view(B * T))
+
+    @torch.no_grad()
+    def generate(self, idx, n, temperature=0.8, top_k=50):
+        """study_note/15-생성-전략 — temperature + top-k"""
+        for _ in range(n):
+            logits, _ = self(idx[:, -self.block_size:])
+            logits = logits[:, -1, :] / temperature
+            v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+            logits[logits < v[:, [-1]]] = -float('inf')
+            idx = torch.cat((idx, torch.multinomial(F.softmax(logits, -1), 1)), 1)
+        return idx
+
+
+# ─────────────────────────────────────────────────── 데이터
+class CharTok:
+    """char-level 토크나이저 (run 02 방식). BPE와 같은 인터페이스."""
+    eot_id = 0
+
+    def __init__(self, chars):
+        self.vocab = ['□'] + chars
+        self.stoi = {c: i + 1 for i, c in enumerate(chars)}
+
+    def encode(self, s):
+        return [self.stoi.get(c, 0) for c in s]
+
+    def decode(self, ids):
+        return ''.join(self.vocab[i] for i in ids)
+
+
+def load_chars(path, min_freq):
+    import collections
+    corpus = open(path, encoding='utf-8').read()
+    cnt = collections.Counter(corpus)
+    chars = sorted(c for c, n in cnt.items() if n >= min_freq)
+    tok = CharTok(chars)
+    data = torch.tensor(tok.encode(corpus), dtype=torch.long)
+    n = int(0.95 * len(data))
+    print("  {:,}자 · vocab {:,} (빈도<{} 인 {}종 제외)".format(
+        len(corpus), len(tok.vocab), min_freq, len(cnt) - len(chars)))
+    return tok, data[:n], data[n:], 1.0
+
+
+def load_episodes(path, tok, val_every):
+    """회차 JSONL -> (train, val, 자/토큰).
+
+    **소설별 층화 추출**: 각 소설 안에서 val_every번째 회차를 val로.
+    전체에서 무작위로 5%를 뽑으면 표본 오차로 소설별 비중이 17/30/53%처럼 튄다(실측).
+    소설 안에서 뽑으면 정확히 1/val_every씩 걸린다.
+
+    회차 끝마다 <|endoftext|>를 넣는다. 없으면 모델이
+    "어떤 화의 마지막 문장 다음엔 다른 화의 첫 문장이 온다"를 학습한다.
+    """
+    eps = [json.loads(l) for l in open(path, encoding='utf-8') if l.strip()]
+    novels = list(dict.fromkeys(e['novel'] for e in eps))
+    val_idx = set()
+    for nv in novels:
+        ids = [i for i, e in enumerate(eps) if e['novel'] == nv]
+        val_idx.update(ids[::val_every])
+
+    tr, va, n_chars = [], [], 0
+    for i, e in enumerate(eps):
+        n_chars += len(e['text'])
+        ids = tok.encode(e['text']) + [tok.eot_id]
+        (va if i in val_idx else tr).extend(ids)
+
+    print("  회차 {:,}편 · train {:,}편 / val {:,}편".format(
+        len(eps), len(eps) - len(val_idx), len(val_idx)))
+    for nv in novels:
+        n_all = sum(1 for e in eps if e['novel'] == nv)
+        n_val = sum(1 for i in val_idx if eps[i]['novel'] == nv)
+        print("    {:<16} val {:>3}/{:<4} = {:.1f}%".format(
+            nv, n_val, n_all, n_val / n_all * 100))
+    return (torch.tensor(tr, dtype=torch.long),
+            torch.tensor(va, dtype=torch.long),
+            n_chars / (len(tr) + len(va)))
+
+
+def load_npy(dirpath):
+    """미리 인코딩해 둔 토큰 캐시를 읽는다 (src/bpe_books.py 산출물).
+
+    91M 토큰을 int64 torch 텐서로 들면 731MB다. **uint16 numpy로 두고
+    배치를 뽑을 때만 int64로 변환**하면 183MB로 끝난다.
+    M1 통합메모리에서는 이 차이가 크다.
+    """
+    meta = json.load(open(os.path.join(dirpath, 'split.json'), encoding='utf-8'))
+    tr = np.load(os.path.join(dirpath, 'tokens_train.npy'))
+    va = np.load(os.path.join(dirpath, 'tokens_val.npy'))
+    tok = BPE.load(meta['tokenizer'])
+    load_npy.meta = meta                    # manifest에 실제 값을 쓰기 위해
+    assert len(tok.vocab) == meta['vocab_size'], "토크나이저와 캐시 불일치"
+    print("  캐시 {} · vocab {:,} · {:.3f}자/토큰".format(
+        dirpath, meta['vocab_size'], meta['chars_per_token']))
+    print("  책 {:,}권 (val {:,}권, {}권마다 1권)".format(
+        meta['n_books'], meta['n_val_books'], meta['val_every']))
+    return tok, tr, va, meta['chars_per_token']
+
+
+# ─────────────────────────────────────────────────── 메인
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--run', required=True, help='runs/ 아래 폴더명')
+    p.add_argument('--data', default='data/cleaned/webnovel/episodes.jsonl')
+    p.add_argument('--tokenizer', default='data/tokenizer/bpe_4096.json',
+                   help="BPE json 경로, 또는 'none'이면 char-level")
+    p.add_argument('--resume', action='store_true')
+    p.add_argument('--val-every', type=int, default=20, help='N편마다 1편을 val로')
+    # 모델
+    p.add_argument('--n-layer', type=int, default=6)
+    p.add_argument('--n-embd', type=int, default=256)
+    p.add_argument('--n-head', type=int, default=8)
+    p.add_argument('--block-size', type=int, default=128)
+    p.add_argument('--dropout', type=float, default=0.1)
+    p.add_argument('--head-bias', action='store_true',
+                   help='출력층에 bias 사용 (기본 False — GGUF 무손실 변환을 위해)')
+    # 훈련
+    p.add_argument('--batch-size', type=int, default=48)
+    p.add_argument('--epochs', type=float, default=4.0,
+                   help='max_iters를 여기서 계산 (4 초과는 과적합 — study_note/16)')
+    p.add_argument('--max-iters', type=int, default=None, help='주면 --epochs 무시')
+    p.add_argument('--eval-interval', type=int, default=500)
+    p.add_argument('--eval-iters', type=int, default=20)
+    p.add_argument('--snap-interval', type=int, default=2000)
+    p.add_argument('--lr', type=float, default=3e-4)
+    p.add_argument('--min-lr', type=float, default=3e-5)
+    p.add_argument('--warmup', type=int, default=200)
+    p.add_argument('--patience', type=int, default=5)
+    p.add_argument('--min-char-freq', type=int, default=5)
+    p.add_argument('--progress', default='auto',
+                   choices=['auto', 'bar', 'plain', 'off'])
+    a = p.parse_args()
+
+    device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+    OUT = 'runs/{}'.format(a.run)
+    os.makedirs(OUT, exist_ok=True)
+
+    # ── 데이터
+    print("데이터 로딩...", flush=True)
+    t_load = time.time()
+    if os.path.isdir(a.data) and os.path.exists(os.path.join(a.data, 'split.json')):
+        tok, train_data, val_data, cpt = load_npy(a.data)
+        tok_meta = {'kind': 'bpe', 'merges': tok.merges, 'vocab': tok.vocab}
+        # 인자 기본값이 아니라 캐시가 실제로 쓴 값을 기록한다
+        a.tokenizer = load_npy.meta['tokenizer']
+        a.val_every = load_npy.meta['val_every']
+    elif a.tokenizer == 'none':
+        tok, train_data, val_data, cpt = load_chars(a.data, a.min_char_freq)
+        tok_meta = {'kind': 'char', 'vocab': tok.vocab}
+    else:
+        tok = BPE.load(a.tokenizer)
+        print("  토크나이저 {} · vocab {:,}".format(a.tokenizer, len(tok.vocab)))
+        train_data, val_data, cpt = load_episodes(a.data, tok, a.val_every)
+        tok_meta = {'kind': 'bpe', 'merges': tok.merges, 'vocab': tok.vocab}
+
+    vocab_size = len(tok.vocab)
+    tps = a.batch_size * a.block_size                     # 스텝당 토큰
+    if a.max_iters is None:
+        raw = a.epochs * len(train_data) / tps
+        # eval_interval 배수로 올림 — run 02의 "마지막 100스텝 미평가" 버그 방지
+        a.max_iters = int(math.ceil(raw / a.eval_interval) * a.eval_interval)
+    epochs = a.max_iters * tps / len(train_data)
+    print("  train {:,} / val {:,} 토큰 · {:.2f}자/토큰 · {:.2f} epoch · {:.1f}초\n".format(
+        len(train_data), len(val_data), cpt, epochs, time.time() - t_load))
+
+    if torch.is_tensor(train_data):                    # 옛 경로와 형식을 맞춘다
+        train_data, val_data = train_data.numpy(), val_data.numpy()
+
+    def get_batch(split):
+        d = train_data if split == 'train' else val_data
+        ix = np.random.randint(len(d) - a.block_size - 1, size=a.batch_size)
+        x = np.stack([d[i:i + a.block_size] for i in ix]).astype(np.int64)
+        y = np.stack([d[i + 1:i + a.block_size + 1] for i in ix]).astype(np.int64)
+        return (torch.from_numpy(x).to(device), torch.from_numpy(y).to(device))
+
+    # ── 모델
+    cfg = dict(n_layer=a.n_layer, n_embd=a.n_embd, n_head=a.n_head,
+               block_size=a.block_size, vocab_size=vocab_size,
+               head_bias=a.head_bias)
+    model = GPT(cfg, a.dropout).to(device)
+    n_params = sum(q.numel() for q in model.parameters())
+    n_emb = vocab_size * a.n_embd
+
+    decay = [q for q in model.parameters() if q.dim() >= 2]
+    nodecay = [q for q in model.parameters() if q.dim() < 2]
+    opt = torch.optim.AdamW([{'params': decay, 'weight_decay': 0.1},
+                             {'params': nodecay, 'weight_decay': 0.0}],
+                            lr=a.lr, betas=(0.9, 0.95))
+
+    start_iter, best, bad = 0, 1e9, 0
+    if a.resume and os.path.exists('{}/last.pt'.format(OUT)):
+        ck = torch.load('{}/last.pt'.format(OUT), map_location=device,
+                        weights_only=False)
+        model.load_state_dict(ck['model'])
+        opt.load_state_dict(ck['optimizer'])
+        start_iter, best = ck['iter'] + 1, ck['best_val']
+        print("재개: step {}부터 (best val {:.4f})\n".format(start_iter, best))
+
+    print("모델 {:.2f}M · {}층 {}차원 {}헤드 · 임베딩 {:.1f}% · 문맥 {}토큰({:.0f}자) · {}".format(
+        n_params / 1e6, a.n_layer, a.n_embd, a.n_head,
+        n_emb / n_params * 100, a.block_size, a.block_size * cpt, device))
+    print("{:,} 스텝 · eval {}마다({}배치) · 스냅샷 {}마다 · 토큰/파라미터 {:.2f}".format(
+        a.max_iters, a.eval_interval, a.eval_iters, a.snap_interval,
+        a.max_iters * tps / n_params))
+    print("=" * 76)
+
+    # ── 훈련
+    @torch.no_grad()
+    def evaluate():
+        model.eval()
+        out = {}
+        for split in ['train', 'val']:
+            L = torch.zeros(a.eval_iters)
+            for k in range(a.eval_iters):
+                L[k] = model(*get_batch(split))[1].item()
+            out[split] = L.mean().item()
+        model.train()
+        return out
+
+    def sample(prompt, n=110, temp=0.8):
+        ids = tok.encode(prompt) or [tok.eot_id]
+        model.eval()
+        o = model.generate(torch.tensor([ids], device=device), n, temperature=temp)
+        model.train()
+        return tok.decode(o[0].tolist())
+
+    def lr_at(i):
+        if i < a.warmup:
+            return a.lr * i / a.warmup
+        r = (i - a.warmup) / max(1, a.max_iters - a.warmup)
+        return a.min_lr + 0.5 * (a.lr - a.min_lr) * (1 + math.cos(math.pi * r))
+
+    base = dict(cfg=cfg, tokenizer=tok_meta, chars_per_token=cpt)
+    hist, t0, ema = [], time.time(), None
+    bar = Progress(a.max_iters, mode=a.progress)
+
+    # 진행 막대는 사람이 보는 것, train.log는 나중에 되짚는 것 — 둘을 나눈다.
+    # 터미널에서 직접 돌려도 로그가 남으므로 진행 상황을 따로 확인할 수 있다.
+    logf = open('{}/train.log'.format(OUT), 'a', encoding='utf-8')
+
+    def say(text):
+        bar.write(text)
+        logf.write(text + "\n")
+        logf.flush()
+
+    say("# {} · {} · {:.2f}M · {}층 {}차원 · vocab {:,} · {:,}스텝 {:.2f}epoch".format(
+        time.strftime("%Y-%m-%d %H:%M"), a.run, n_params / 1e6,
+        a.n_layer, a.n_embd, vocab_size, a.max_iters, epochs))
+
+    for it in range(start_iter, a.max_iters + 1):
+        lr = lr_at(it)
+        for g in opt.param_groups:
+            g['lr'] = lr
+
+        if it % a.eval_interval == 0:
+            L = evaluate()
+            hist.append((it, L['train'], L['val']))
+            say("\nstep {:>5}  train {:.4f}  val {:.4f}  (ppl {:>6.1f})  "
+                "글자당 {:.4f}  격차 {:+.4f}  {:.1f}분".format(
+                    it, L['train'], L['val'], math.exp(L['val']),
+                    L['val'] / cpt, L['val'] - L['train'],
+                    (time.time() - t0) / 60))
+            say("  -> " + repr(sample('그는')))
+
+            torch.save({**base, 'model': model.state_dict(),
+                        'optimizer': opt.state_dict(), 'iter': it,
+                        'best_val': best}, '{}/last.pt'.format(OUT))
+            if L['val'] < best:
+                best, bad = L['val'], 0
+                torch.save({**base, 'model': model.state_dict(),
+                            'val': best, 'iter': it}, '{}/best.pt'.format(OUT))
+            else:
+                bad += 1
+                if bad >= a.patience:
+                    say("\n[early stop] val이 {}회 연속 개선 없음".format(a.patience))
+                    break
+            if it > 0 and it % a.snap_interval == 0:
+                torch.save({**base, 'model': model.state_dict(), 'iter': it,
+                            'val': L['val']}, '{}/snap_{}.pt'.format(OUT, it))
+
+        if it >= a.max_iters:
+            break
+
+        xb, yb = get_batch('train')
+        _, loss = model(xb, yb)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+
+        ema = loss.item() if ema is None else 0.98 * ema + 0.02 * loss.item()
+        bar.update(it + 1, loss="{:.3f}".format(ema),
+                   lr="{:.1e}".format(lr),
+                   ep="{:.2f}".format((it + 1) * tps / len(train_data)))
+
+    bar.close()
+    mins = (time.time() - t0) / 60
+    say("=" * 76)
+    say("완료 · best val {:.4f} (ppl {:.1f}, 글자당 {:.4f}) · {:.1f}분".format(
+        best, math.exp(best), best / cpt, mins))
+
+    # ── manifest
+    rows = "\n".join("| {} | {:.4f} | {:.4f} | {:.1f} | {:.4f} | {:+.4f} |".format(
+        i, t, v, math.exp(v), v / cpt, v - t) for i, t, v in hist)
+    open('{}/manifest.md'.format(OUT), 'w', encoding='utf-8').write(
+        MANIFEST.format(
+            run=a.run, data=a.data, tokz=a.tokenizer, V=vocab_size, cpt=cpt,
+            ntr=len(train_data), nva=len(val_data), ep=epochs, ve=a.val_every,
+            P=n_params / 1e6, embp=n_emb / n_params * 100,
+            C=a.n_embd, L=a.n_layer, H=a.n_head, T=a.block_size,
+            ctx=a.block_size * cpt, do=a.dropout,
+            tpp=a.max_iters * tps / n_params,
+            lr=a.lr, mlr=a.min_lr, wu=a.warmup, B=a.batch_size,
+            ei=a.eval_interval, en=a.eval_iters, dev=device, mins=mins,
+            best=best, bppl=math.exp(best), bpc=best / cpt,
+            rows=rows, si=a.snap_interval))
+    print("manifest: {}/manifest.md".format(OUT))
+
+    say("\n=== 여러 프롬프트 ===")
+    for pr in ["그는", "\"", "[성좌", "나는"]:
+        say("\n[{!r}]\n  {!r}".format(pr, sample(pr, 180)))
+    logf.close()
+
+
+MANIFEST = """# {run}
+
+## 데이터
+- `{data}`
+- 토크나이저: `{tokz}` (vocab {V:,}, {cpt:.3f}자/토큰)
+- train {ntr:,} / val {nva:,} 토큰 · **{ep:.2f} epoch**
+- val 분할: 분류별 층화 추출 ({ve}편마다 1편)
+
+## 모델
+| | |
+|---|---|
+| 파라미터 | {P:.2f}M (임베딩 {embp:.1f}%) |
+| n_embd / n_layer / n_head | {C} / {L} / {H} |
+| block_size | {T}토큰 = {ctx:.0f}자 |
+| dropout | {do} |
+| weight tying | 사용 |
+| 토큰/파라미터 | {tpp:.2f} |
+
+## 훈련
+| | |
+|---|---|
+| 스크립트 | `src/train_gpt.py` |
+| lr | {lr} -> {mlr} (warmup {wu} + cosine) |
+| batch x block | {B} x {T} |
+| eval | {ei}스텝마다 {en}배치 |
+| 장비 | {dev} |
+| 소요 | {mins:.1f}분 |
+| **best val** | **{best:.4f} (ppl {bppl:.1f})** |
+| **글자당 loss** | **{bpc:.4f}** <- 토크나이저가 다른 런과 비교할 땐 이 값 |
+
+## 결과
+| step | train | val | ppl | 글자당 | 격차 |
+|---|---|---|---|---|---|
+{rows}
+
+## 체크포인트
+- `best.pt` — val 최저 (배포·생성용)
+- `last.pt` — 최종 (optimizer 포함, `--resume`으로 재개)
+- `snap_*.pt` — {si}스텝마다 (학습 과정 비교용)
+"""
+
+
+if __name__ == '__main__':
+    main()

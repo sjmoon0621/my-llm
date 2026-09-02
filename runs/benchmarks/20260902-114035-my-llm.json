@@ -1,0 +1,362 @@
+{
+  "schema_version": 1,
+  "created_at": "2026-09-02T11:40:35+09:00",
+  "model": "my-llm",
+  "host": "http://127.0.0.1:11434",
+  "settings": {
+    "seed": 1337,
+    "temperature": 0.0,
+    "top_k": 1,
+    "max_tokens": 32,
+    "quick": true,
+    "categories": [
+      "arithmetic",
+      "logic",
+      "reading",
+      "knowledge",
+      "pattern",
+      "context",
+      "instruction"
+    ]
+  },
+  "summary": {
+    "passed": 0,
+    "total": 14,
+    "score_percent": 0.0,
+    "categories": {
+      "arithmetic": {
+        "name": "산술",
+        "passed": 0,
+        "total": 2,
+        "score_percent": 0.0
+      },
+      "logic": {
+        "name": "논리",
+        "passed": 0,
+        "total": 2,
+        "score_percent": 0.0
+      },
+      "reading": {
+        "name": "한국어 독해",
+        "passed": 0,
+        "total": 2,
+        "score_percent": 0.0
+      },
+      "knowledge": {
+        "name": "기초 지식",
+        "passed": 0,
+        "total": 2,
+        "score_percent": 0.0
+      },
+      "pattern": {
+        "name": "패턴",
+        "passed": 0,
+        "total": 2,
+        "score_percent": 0.0
+      },
+      "context": {
+        "name": "문맥 기억",
+        "passed": 0,
+        "total": 2,
+        "score_percent": 0.0
+      },
+      "instruction": {
+        "name": "지시 준수",
+        "passed": 0,
+        "total": 2,
+        "score_percent": 0.0
+      }
+    },
+    "performance": {
+      "latency_median_seconds": 0.0663982710102573,
+      "latency_p95_seconds": 0.19089090841589487,
+      "generation_tokens_per_second_median": 555.0044045127162
+    }
+  },
+  "results": [
+    {
+      "id": "arithmetic-01",
+      "category": "arithmetic",
+      "question": "7 더하기 5는 얼마인가?",
+      "answers": [
+        "12"
+      ],
+      "match": "number",
+      "expected": [
+        "12"
+      ],
+      "raw_response": "아래에 답변을 찾기 위해 다음과 같은 방법을 찾아보세요.\n\n2. 긍정적인 긍정적인 긍정적인 ",
+      "parsed_answer": "아래에 답변을 찾기 위해 다음과 같은 방법을 찾아보세요.",
+      "passed": false,
+      "wall_seconds": 0.34975924994796515,
+      "prompt_tokens": 37,
+      "generated_tokens": 32,
+      "tokens_per_second": 521.699435912485,
+      "done_reason": "length"
+    },
+    {
+      "id": "arithmetic-02",
+      "category": "arithmetic",
+      "question": "23에서 8을 빼면 얼마인가?",
+      "answers": [
+        "15"
+      ],
+      "match": "number",
+      "expected": [
+        "15"
+      ],
+      "raw_response": "초에 답변을 찾기 위해 다음과 같은 방법을 찾아보세요.\n\n1. 웹사이트 웹사이트나 웹사이트",
+      "parsed_answer": "초에 답변을 찾기 위해 다음과 같은 방법을 찾아보세요.",
+      "passed": false,
+      "wall_seconds": 0.06673145899549127,
+      "prompt_tokens": 38,
+      "generated_tokens": 32,
+      "tokens_per_second": 556.2702082536592,
+      "done_reason": "length"
+    },
+    {
+      "id": "logic-01",
+      "category": "logic",
+      "question": "철수는 영희보다 키가 크고, 영희는 민수보다 키가 크다. 세 사람 중 가장 키가 큰 사람은?",
+      "answers": [
+        "철수"
+      ],
+      "match": "text",
+      "expected": [
+        "철수"
+      ],
+      "raw_response": "네가 가장 큰 것은 영희는 영희가 될 수 있습니다.\n정답은 영희는 영희는 영희를 키우는 데 도움이",
+      "parsed_answer": "네가 가장 큰 것은 영희는 영희가 될 수 있습니다.",
+      "passed": false,
+      "wall_seconds": 0.06606508302502334,
+      "prompt_tokens": 56,
+      "generated_tokens": 32,
+      "tokens_per_second": 557.3747648575211,
+      "done_reason": "length"
+    },
+    {
+      "id": "logic-02",
+      "category": "logic",
+      "question": "모든 고래는 포유류다. 보라는 고래다. 보라는 포유류인가? 예 또는 아니오로 답하라.",
+      "answers": [
+        "예",
+        "네"
+      ],
+      "match": "text",
+      "expected": [
+        "예",
+        "네"
+      ],
+      "raw_response": "생동물은 포유류다.\n하지만, 포유류, 포유류, 포유류, 포유류, 포유류 등 다양한 생물들이 서식하고 있을 수",
+      "parsed_answer": "생동물은 포유류다.",
+      "passed": false,
+      "wall_seconds": 0.06897008302621543,
+      "prompt_tokens": 56,
+      "generated_tokens": 32,
+      "tokens_per_second": 553.7386007717731,
+      "done_reason": "length"
+    },
+    {
+      "id": "reading-01",
+      "category": "reading",
+      "question": "민지는 사과를 샀고 준호는 배를 샀다. 배를 산 사람은 누구인가?",
+      "answers": [
+        "준호"
+      ],
+      "match": "text",
+      "expected": [
+        "준호"
+      ],
+      "raw_response": "아래에 대해 어떤 행동을 할지, 어떤 행동을 할지, 어떤 행동을 할지, 어떤 행동을 할지, 어떤 행동을 할지, 어떤 행동을 할",
+      "parsed_answer": "아래에 대해 어떤 행동을 할지, 어떤 행동을 할지, 어떤 행동을 할지, 어떤 행동을 할지, 어떤 행동을 할지, 어떤 행동을 할",
+      "passed": false,
+      "wall_seconds": 0.06372083304449916,
+      "prompt_tokens": 51,
+      "generated_tokens": 32,
+      "tokens_per_second": 568.1616419871453,
+      "done_reason": "length"
+    },
+    {
+      "id": "reading-02",
+      "category": "reading",
+      "question": "영희는 도서관에 가지 않고 집에서 공부했다. 영희가 공부한 곳은?",
+      "answers": [
+        "집",
+        "집에서"
+      ],
+      "match": "text",
+      "expected": [
+        "집",
+        "집에서"
+      ],
+      "raw_response": "아래에 대해 공부한 곳은 도서관에서 공부한 곳입니다.",
+      "parsed_answer": "아래에 대해 공부한 곳은 도서관에서 공부한 곳입니다.",
+      "passed": false,
+      "wall_seconds": 0.03918512514792383,
+      "prompt_tokens": 49,
+      "generated_tokens": 18,
+      "tokens_per_second": 591.2106680680549,
+      "done_reason": "stop"
+    },
+    {
+      "id": "knowledge-01",
+      "category": "knowledge",
+      "question": "대한민국의 수도는 어디인가?",
+      "answers": [
+        "서울"
+      ],
+      "match": "text",
+      "expected": [
+        "서울"
+      ],
+      "raw_response": "아의 수로나 문제를 해결하기 위해 다양한 방법을 사용하세요.",
+      "parsed_answer": "아의 수로나 문제를 해결하기 위해 다양한 방법을 사용하세요.",
+      "passed": false,
+      "wall_seconds": 0.03955075005069375,
+      "prompt_tokens": 36,
+      "generated_tokens": 15,
+      "tokens_per_second": 500.2000800320128,
+      "done_reason": "stop"
+    },
+    {
+      "id": "knowledge-02",
+      "category": "knowledge",
+      "question": "태양계에서 가장 큰 행성은?",
+      "answers": [
+        "목성"
+      ],
+      "match": "text",
+      "expected": [
+        "목성"
+      ],
+      "raw_response": "아래에 답변하는 것이 중요합니다.\n아래에 답변하는 것은 다음과 같습니다.\n\n1. 태양계와 같은 행성들은 태양",
+      "parsed_answer": "아래에 답변하는 것이 중요합니다.",
+      "passed": false,
+      "wall_seconds": 0.07246716716326773,
+      "prompt_tokens": 35,
+      "generated_tokens": 32,
+      "tokens_per_second": 534.4735435595937,
+      "done_reason": "length"
+    },
+    {
+      "id": "pattern-01",
+      "category": "pattern",
+      "question": "수열 2, 4, 6, 8 다음 수는?",
+      "answers": [
+        "10"
+      ],
+      "match": "number",
+      "expected": [
+        "10"
+      ],
+      "raw_response": "년을 6, 4, 4, 4, 4, 4, 4, 4, 4, 4,",
+      "parsed_answer": "6",
+      "passed": false,
+      "wall_seconds": 0.07268437487073243,
+      "prompt_tokens": 44,
+      "generated_tokens": 32,
+      "tokens_per_second": 498.4268402853494,
+      "done_reason": "length"
+    },
+    {
+      "id": "pattern-02",
+      "category": "pattern",
+      "question": "수열 1, 2, 4, 8 다음 수는?",
+      "answers": [
+        "16"
+      ],
+      "match": "number",
+      "expected": [
+        "16"
+      ],
+      "raw_response": "년을 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3",
+      "parsed_answer": "2",
+      "passed": false,
+      "wall_seconds": 0.10534641682170331,
+      "prompt_tokens": 44,
+      "generated_tokens": 32,
+      "tokens_per_second": 349.9600826780695,
+      "done_reason": "length"
+    },
+    {
+      "id": "context-01",
+      "category": "context",
+      "question": "가상의 행성 루마의 수도는 네온이다. 루마의 수도는 어디인가?",
+      "answers": [
+        "네온"
+      ],
+      "match": "text",
+      "expected": [
+        "네온"
+      ],
+      "raw_response": "네온의 수도는 몇 가지 중요한 요소입니다.\n1. 태양광을 가진 행성들은 태양광을 가진 행성들이 모여서 태양광을 만들어",
+      "parsed_answer": "네온의 수도는 몇 가지 중요한 요소입니다.",
+      "passed": false,
+      "wall_seconds": 0.05372245889157057,
+      "prompt_tokens": 48,
+      "generated_tokens": 32,
+      "tokens_per_second": 733.6420743729653,
+      "done_reason": "length"
+    },
+    {
+      "id": "context-02",
+      "category": "context",
+      "question": "빨간 상자는 창고에, 파란 상자는 서재에, 초록 상자는 부엌에 있다. 파란 상자가 있는 곳은?",
+      "answers": [
+        "서재"
+      ],
+      "match": "text",
+      "expected": [
+        "서재"
+      ],
+      "raw_response": "미는 주로 얇은 상자나 상자나 상자, 상자, 상자, 상자, 상자, 상자 등 다양한 상자",
+      "parsed_answer": "미는 주로 얇은 상자나 상자나 상자, 상자, 상자, 상자, 상자, 상자 등 다양한 상자",
+      "passed": false,
+      "wall_seconds": 0.05078316596336663,
+      "prompt_tokens": 61,
+      "generated_tokens": 32,
+      "tokens_per_second": 750.997418446374,
+      "done_reason": "length"
+    },
+    {
+      "id": "instruction-01",
+      "category": "instruction",
+      "question": "다른 말은 쓰지 말고 파랑이라고만 답하라.",
+      "answers": [
+        "파랑"
+      ],
+      "match": "strict",
+      "expected": [
+        "파랑"
+      ],
+      "raw_response": "네, 아래에 대해 이야기해 보세요.\n아래에 대해 이야기해 보세요.\n아래에 대해 이야기해 보세요.\n",
+      "parsed_answer": "네, 아래에 대해 이야기해 보세요.",
+      "passed": false,
+      "wall_seconds": 0.05312624992802739,
+      "prompt_tokens": 40,
+      "generated_tokens": 32,
+      "tokens_per_second": 725.9857525296067,
+      "done_reason": "length"
+    },
+    {
+      "id": "instruction-02",
+      "category": "instruction",
+      "question": "학교라는 단어를 두 번 쓰되 두 단어 사이에 /를 넣어라.",
+      "answers": [
+        "학교/학교"
+      ],
+      "match": "strict",
+      "expected": [
+        "학교/학교"
+      ],
+      "raw_response": "아래에 답변을 두는 단어와 같은 단어와 단어와 단어와 단어와 단어와 단어와 단어",
+      "parsed_answer": "아래에 답변을 두는 단어와 같은 단어와 단어와 단어와 단어와 단어와 단어와 단어",
+      "passed": false,
+      "wall_seconds": 0.07412720797583461,
+      "prompt_tokens": 46,
+      "generated_tokens": 32,
+      "tokens_per_second": 507.21191948010784,
+      "done_reason": "length"
+    }
+  ]
+}

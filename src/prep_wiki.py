@@ -1,0 +1,171 @@
+"""위키백과 -> 문서 단위 JSONL (한국어 + 영어)
+
+    .venv/bin/python -u src/prep_wiki.py
+
+출력: data/cleaned/wiki/wiki.jsonl   (한 줄 = 기사 한 편)
+
+────────────────────────────────────────────────────────────────
+왜 위키백과인가
+────────────────────────────────────────────────────────────────
+① **문서가 온전하다.** 지금 말뭉치의 최대 약점이 이것으로 해결된다:
+
+   AI Hub 도서(029)는 저작권 보호로 **문단이 무작위로 섞여 있다.**
+   실측: 동일 저자 연속 구간의 중앙값이 1문단. -> 논리 전개를 배울 수 없다.
+
+   위키백과 기사는 문단 순서가 살아 있는 **진짜 문서**다.
+   웹소설 회차(6,000자)보다도 구조가 온전하다.
+
+② **문체가 맞는다.** 우리 한국어 말뭉치가 교양서·역사·과학이라 설명문 위주다.
+   FineWeb/C4의 웹 텍스트나 Gutenberg의 1928년 이전 영어보다 위키가 가깝다.
+
+③ **영어와 한국어를 같은 소스에서** 받으므로 문체가 자동 정렬된다.
+
+④ 라틴 문자·기호·수식 표기가 들어온다. 현재 모델은 `DNA`도 `km/s`도 쓸 수 없다.
+
+────────────────────────────────────────────────────────────────
+받는 방법 — parquet shard 직접 내려받기
+────────────────────────────────────────────────────────────────
+`datasets`의 streaming=True는 행을 내주기 전에 큰 shard를 통째로 받아
+8분이 지나도 첫 행이 안 나왔다. **shard를 직접 받아 pyarrow로 읽는다.**
+진행 상황이 보이고, 몇 개를 받을지 통제된다.
+
+    20231101.ko : 3개 shard  x 400 MB
+    20231101.en : 41개 shard x 420 MB
+
+목표가 ko 40M자 / en 70M자이므로 **각 1개면 충분하다.**
+"""
+import argparse
+import json
+import os
+import re
+import time
+import unicodedata
+
+DST = "data/cleaned/wiki/wiki.jsonl"
+DATASET = "wikimedia/wikipedia"
+
+# 문서 끝의 부록 절 — 본문이 아니라 나열이다
+TAIL_KO = re.compile(r"\n\s*(같이 보기|각주|참고 문헌|참고 자료|외부 링크|출처)\s*\n")
+TAIL_EN = re.compile(r"\n\s*(See also|References|Further reading|External links|"
+                     r"Notes|Bibliography|Citations)\s*\n")
+MULTI_NL = re.compile(r"\n{3,}")
+MULTI_SP = re.compile(r"[ \t]{2,}")
+# 목록·표가 대부분인 기사 (연도별 목록 등)는 산문이 아니다
+LIST_LINE = re.compile(r"^\s*[-*•·]|^\s*\d+\s*[.)]\s")
+
+
+def clean(text, lang):
+    tail = TAIL_KO if lang == 'ko' else TAIL_EN
+    m = tail.search(text)
+    if m:
+        text = text[:m.start()]
+    text = unicodedata.normalize("NFC", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [MULTI_SP.sub(" ", l.rstrip()) for l in text.split("\n")]
+    text = MULTI_NL.sub("\n\n", "\n".join(lines)).strip()
+    return text
+
+
+def is_prose(text):
+    """목록·표 위주 기사 걸러내기."""
+    lines = [l for l in text.split("\n") if l.strip()]
+    if not lines:
+        return False
+    listy = sum(1 for l in lines if LIST_LINE.match(l))
+    if listy / len(lines) > 0.3:
+        return False
+    # 평균 줄 길이가 너무 짧으면 나열이다
+    return sum(len(l) for l in lines) / len(lines) >= 40
+
+
+HF = "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/"
+SHARDS = {"ko": "20231101.ko/train-00000-of-00003.parquet",
+          "en": "20231101.en/train-00000-of-00041.parquet"}
+CACHE = "data/raw/wiki"
+
+
+def fetch_shard(lang):
+    """parquet shard를 받는다 (이미 있으면 재사용)."""
+    import requests
+    os.makedirs(CACHE, exist_ok=True)
+    path = os.path.join(CACHE, "{}.parquet".format(lang))
+    if os.path.exists(path) and os.path.getsize(path) > 1e8:
+        print("    캐시 사용: {} ({:.0f} MB)".format(path, os.path.getsize(path) / 1e6))
+        return path
+    url = HF + SHARDS[lang]
+    print("    내려받는 중: {}".format(SHARDS[lang]), flush=True)
+    t0 = time.time()
+    with requests.get(url, stream=True, timeout=120) as r:
+        r.raise_for_status()
+        total = int(r.headers.get("content-length", 0))
+        done = 0
+        with open(path, "wb") as f:
+            for chunk in r.iter_content(1 << 22):        # 4MB
+                f.write(chunk)
+                done += len(chunk)
+                if done % (1 << 26) < (1 << 22):         # 64MB마다
+                    print("      {:.0f}/{:.0f} MB  {:.1f}분".format(
+                        done / 1e6, total / 1e6, (time.time() - t0) / 60), flush=True)
+    print("    완료 {:.0f} MB · {:.1f}분".format(done / 1e6, (time.time() - t0) / 60))
+    return path
+
+
+def collect(lang, budget, min_chars, out, verbose_every=20_000_000):
+    import pyarrow.parquet as pq
+    path = fetch_shard(lang)
+    pf = pq.ParquetFile(path)
+    got = n = skipped = 0
+    t0 = time.time()
+    for batch in pf.iter_batches(batch_size=2000, columns=["title", "text"]):
+        titles = batch.column("title").to_pylist()
+        texts = batch.column("text").to_pylist()
+        for title, raw in zip(titles, texts):
+            text = clean(raw, lang)
+            if len(text) < min_chars or not is_prose(text):
+                skipped += 1
+                continue
+            out.write(json.dumps({"lang": lang, "title": title,
+                                  "text": text, "n_chars": len(text)},
+                                 ensure_ascii=False) + "\n")
+            got += len(text)
+            n += 1
+            if got // verbose_every != (got - len(text)) // verbose_every:
+                print("    {} {:>6.1f}M자 · {:,}편 · {:.1f}분".format(
+                    lang, got / 1e6, n, (time.time() - t0) / 60), flush=True)
+        if got >= budget:
+            break
+    return n, got, skipped
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ko", type=int, default=40_000_000, help="한국어 목표 글자수")
+    ap.add_argument("--en", type=int, default=70_000_000, help="영어 목표 글자수")
+    ap.add_argument("--min-chars", type=int, default=1_500,
+                    help="이보다 짧은 기사는 제외 (토막글)")
+    a = ap.parse_args()
+
+    os.makedirs(os.path.dirname(DST), exist_ok=True)
+    report = []
+    with open(DST, "w", encoding="utf-8") as f:
+        for lang, budget in [("ko", a.ko), ("en", a.en)]:
+            print("[{}] 목표 {:,}자 수집 시작...".format(lang, budget), flush=True)
+            n, got, skipped = collect(lang, budget, a.min_chars, f)
+            report.append((lang, n, got, skipped))
+            print("[{}] {:,}편 / {:,}자 (제외 {:,}편)\n".format(lang, n, got, skipped),
+                  flush=True)
+
+    print("=" * 56)
+    print("{:<8}{:>10}{:>14}{:>12}".format("언어", "기사", "글자", "평균 길이"))
+    print("-" * 56)
+    tot = sum(r[2] for r in report)
+    for lang, n, got, _ in report:
+        print("{:<8}{:>10,}{:>13,.1f}M{:>11,}자".format(lang, n, got / 1e6, got // max(1, n)))
+    print("-" * 56)
+    print("{:<8}{:>10,}{:>13,.1f}M".format(
+        "합계", sum(r[1] for r in report), tot / 1e6))
+    print("\n-> {}  ({:.0f} MB)".format(DST, os.path.getsize(DST) / 1e6))
+
+
+if __name__ == "__main__":
+    main()
