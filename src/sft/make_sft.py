@@ -44,7 +44,10 @@ import zipfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from bpe import BPE, UNK                                       # noqa: E402
 
-TOKENIZER = "data/tokenizer/bpe_books.json"
+# run 08부터 bpe_v2 (라틴 52자 + 기호 포함).
+# bpe_books(알파벳 0자)로 거르면 영어·콜론·괄호가 든 답변이 전부 탈락해
+# 원본 36,988쌍 중 22,955쌍만 남았다. bpe_v2로는 34,228쌍 (+49%).
+TOKENIZER = "data/tokenizer/bpe_v2.json"
 DST_DIR = "data/sft"
 MIN_ANS = 20
 MAX_UNK_RATE = 0.01                 # 답변 글자의 1% 초과가 <unk>면 버린다

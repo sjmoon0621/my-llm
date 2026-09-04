@@ -71,7 +71,22 @@ class BPE:
 
     # ────────────────────────────────────────────── 훈련
     @classmethod
-    def train(cls, text, vocab_size, min_char_freq=5, verbose=True):
+    def train(cls, text, vocab_size, min_char_freq=5, verbose=True,
+              no_digit_merge=False):
+        """no_digit_merge=True면 숫자가 든 쌍을 절대 병합하지 않는다.
+
+        왜 필요한가 — bpe_v2(기본값 False)의 실측:
+
+            37    -> '3','7'        123  -> '12','3'
+            1000  -> '1','000'      45   -> ' 4','5'   (앞 공백이 붙는다)
+
+        `123`이 두 토큰이고 `456`이 세 토큰이면 **자릿수가 대응되지 않는다.**
+        받아올림을 배우려면 일의 자리끼리, 십의 자리끼리 맞물려야 하는데
+        경계가 수마다 달라 알고리즘이 아니라 표를 외우게 된다.
+        Llama 3가 숫자를 한 자리씩 쪼개는 이유가 이것이다.
+
+        산술 데이터를 섞을 때는 반드시 켤 것. 끄면 데이터를 넣어도 학습되지 않는다.
+        """
         word_freq = collections.Counter(pretokenize(text))
         if verbose:
             print("  어절 {:,}종 / {:,}개".format(
@@ -110,18 +125,27 @@ class BPE:
         if n_merges <= 0:
             sys.exit("vocab_size가 너무 작다. 기본 문자만 {}종.".format(len(base)))
 
+        def digit_pair(p):
+            return any(ch.isdigit() for ch in p[0] + p[1])
+
         merges = []
+        n_skip = 0
         for step in range(n_merges):
             best, cnt = None, 0
             while heap:                             # lazy deletion — 낡은 항목 건너뛰기
                 negc, p = heapq.heappop(heap)
                 if pair_cnt.get(p, 0) == -negc:
+                    if no_digit_merge and digit_pair(p):
+                        n_skip += 1                 # 버린다. 다시 올라와도 또 버린다.
+                        continue
                     best, cnt = p, -negc
                     break
             if best is None or cnt < 2:
                 if verbose:
                     print("  병합 중단 — 남은 쌍 빈도 부족 (step {})".format(step))
                 break
+            if no_digit_merge and verbose and step == n_merges - 1:
+                print("  숫자 쌍 {:,}회 거부 (한 자리씩 유지)".format(n_skip))
 
             merges.append(best)
             new_sym = best[0] + best[1]
