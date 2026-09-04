@@ -146,30 +146,32 @@ def main():
         ours, _ = model(idx)
         theirs = gpt2_forward(t, cfg, idx)
 
-    # head.bias를 뺀 것과 비교해야 공정하다
-    ours_nobias = ours - sd['head.bias']
-    d_nobias = (ours_nobias - theirs).abs().max().item()
-    d_withbias = (ours - theirs).abs().max().item()
-
+    has_bias = 'head.bias' in sd
     print("\n=== 검증 ===")
-    print("  head.bias 제외 시 최대 오차 : {:.3e}  {}".format(
-        d_nobias, "✅ 일치" if d_nobias < 1e-3 else "❌ 불일치"))
-    print("  head.bias 포함 시 최대 오차 : {:.3e}".format(d_withbias))
+    if has_bias:
+        # bias는 GGUF로 못 옮기므로, 그걸 뺀 것과 비교해야 재배치 자체를 검증할 수 있다
+        d = (ours - sd['head.bias'] - theirs).abs().max().item()
+        print("  head.bias 제외 시 최대 오차 : {:.3e}  {}".format(
+            d, "✅ 재배치 정확" if d < 1e-3 else "❌ 불일치"))
+        print("  head.bias 포함 시 최대 오차 : {:.3e}  ← 이만큼 손실된다".format(
+            (ours - theirs).abs().max().item()))
+        hb = sd['head.bias']
+        print("\n=== 버려지는 head.bias ===")
+        print("  절대값 평균 {:.4f} · 최대 {:.4f} · 표준편차 {:.4f}".format(
+            hb.abs().mean(), hb.abs().max(), hb.std()))
+        print("  logit 표준편차 대비 : {:.1%}".format((hb.std() / ours.std()).item()))
+    else:
+        d = (ours - theirs).abs().max().item()
+        print("  최대 오차 : {:.3e}  {}".format(
+            d, "✅ 일치" if d < 1e-3 else "❌ 불일치"))
+        print("  **head_bias=False 모델 — 버려지는 것이 없다. 변환이 무손실이다.**")
 
-    hb = sd['head.bias']
-    print("\n=== 버려지는 head.bias의 크기 ===")
-    print("  절대값 평균 {:.4f} · 최대 {:.4f} · 표준편차 {:.4f}".format(
-        hb.abs().mean(), hb.abs().max(), hb.std()))
-    print("  logit 표준편차 대비 : {:.1%}".format((hb.std() / ours.std()).item()))
-
-    # 실제로 top-1 예측이 바뀌는가
     same = (ours.argmax(-1) == theirs.argmax(-1)).float().mean().item()
-    print("  top-1 예측 일치율 : {:.2%}".format(same))
-    topk_ours = ours.topk(10, -1).indices
-    topk_theirs = theirs.topk(10, -1).indices
-    overlap = sum(len(set(a.tolist()) & set(b.tolist()))
-                  for a, b in zip(topk_ours.reshape(-1, 10), topk_theirs.reshape(-1, 10)))
-    print("  top-10 겹침 : {:.1%}".format(overlap / (topk_ours.numel())))
+    print("\n  top-1 예측 일치율 : {:.2%}".format(same))
+    ta = ours.topk(10, -1).indices.reshape(-1, 10)
+    tb = theirs.topk(10, -1).indices.reshape(-1, 10)
+    overlap = sum(len(set(x.tolist()) & set(y.tolist())) for x, y in zip(ta, tb))
+    print("  top-10 겹침 : {:.1%}".format(overlap / ta.numel()))
 
 
 if __name__ == '__main__':
