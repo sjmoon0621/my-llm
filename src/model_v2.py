@@ -1,0 +1,197 @@
+"""현대적 아키텍처 (Llama 계열) — 2019년 GPT-2 구성과 비교용
+
+train_gpt.py의 GPT(v1)는 GPT-2(2019) 그대로다. 이 파일은 같은 파라미터 예산에서
+**6년치 기법 개선**만 적용한 v2다. 데이터·크기를 고정하고 이것만 바꿔 비교한다.
+
+────────────────────────────────────────────────────────────────
+무엇이 바뀌었나
+────────────────────────────────────────────────────────────────
+| | v1 (GPT-2, 2019) | v2 (Llama 계열, 2023~) |
+|---|---|---|
+| 정규화 | LayerNorm (평균 빼기 + bias) | **RMSNorm** (bias 없음, 파라미터 절반) |
+| 위치 | 학습되는 표 `pos_emb[T, C]` | **RoPE** (함수, 표 없음) |
+| FFN | Linear -> GELU -> Linear (2개 표, 4d) | **SwiGLU** (3개 표, 8d/3) |
+| 어텐션 | 헤드마다 개별 Linear | **융합 QKV + SDPA** |
+
+**RoPE가 실용적으로 제일 크다.** v1은 위치가 표라서 SFT에서 문맥을 128->512로 늘릴 때
+"128~511행을 새로 만들어야" 했다(run 05). RoPE는 위치의 **함수**라 그 작업 자체가 없다.
+
+**SDPA(scaled_dot_product_attention)**는 정확도가 아니라 **속도** 개선이다.
+v1은 헤드 8개를 파이썬 for로 돌며 각각 행렬곱했는데, v2는 한 번에 처리한다.
+"""
+import math
+
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+
+
+class RMSNorm(nn.Module):
+    """LayerNorm에서 **평균 빼기와 bias를 없앤** 것.
+
+        LayerNorm : (x - mean) / std * g + b
+        RMSNorm   : x / rms(x) * g          (rms = sqrt(mean(x^2)))
+
+    평균을 빼는 연산이 사실상 기여하지 않는다는 것이 밝혀져(Zhang & Sennrich 2019)
+    Llama 이후 표준이 됐다. 파라미터가 절반이고 연산도 적다.
+    """
+    def __init__(self, C, eps=1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(C))
+
+    def forward(self, x):
+        rms = x.pow(2).mean(-1, keepdim=True).add(self.eps).rsqrt()
+        return (x * rms) * self.weight
+
+
+def rope_tables(head_dim, max_T, theta=10000.0, device=None):
+    """RoPE용 cos/sin 표를 미리 계산.
+
+    head_dim을 **d/2개의 2차원 쌍**으로 보고, 쌍마다 다른 주파수로 회전시킨다.
+      쌍 0        빠르게 회전 -> 1~2 토큰 차이에 민감 (국소 거리)
+      쌍 d/2      느리게 회전 -> 수백 토큰 차이를 구분 (전역 거리)
+    주파수는 등비수열 theta^(-2i/d). study_note/09-위치-인코딩 참조.
+    """
+    inv = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
+    t = torch.arange(max_T, device=device).float()
+    freqs = torch.outer(t, inv)                       # (T, hd/2)
+    return torch.polar(torch.ones_like(freqs), freqs)   # 복소수 e^(i·freq)
+
+
+def apply_rope(x, freqs_cis):
+    """x: (B, H, T, hd) 를 위치에 따라 회전시킨다. **복소수 곱으로 한 번에.**
+
+    2D 회전은 복소수 곱셈과 같다:  (a + bi) * (cos + i·sin)
+    직관적인 `stack`+`flatten` 구현은 메모리를 두 번 재배치해 MPS에서 15.1ms가 걸렸다.
+    복소수로 하면 **1.1ms** — 14배 빠르다. (q·k 양쪽에 적용하므로 스텝당 28ms 절약)
+    """
+    T = x.shape[2]
+    xc = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
+    return torch.view_as_real(xc * freqs_cis[:T].view(1, 1, T, -1)).flatten(-2).type_as(x)
+
+
+class Attention(nn.Module):
+    """융합 QKV + RoPE + SDPA. GQA(kv 헤드 축소) 선택 지원."""
+    def __init__(self, C, n_head, n_kv_head, drop):
+        super().__init__()
+        assert C % n_head == 0 and n_head % n_kv_head == 0
+        self.nh, self.nkv, self.hd = n_head, n_kv_head, C // n_head
+        self.rep = n_head // n_kv_head
+        self.wq = nn.Linear(C, n_head * self.hd, bias=False)
+        self.wk = nn.Linear(C, n_kv_head * self.hd, bias=False)
+        self.wv = nn.Linear(C, n_kv_head * self.hd, bias=False)
+        self.wo = nn.Linear(C, C, bias=False)
+        self.drop = drop
+
+    def forward(self, x, freqs_cis):
+        B, T, C = x.shape
+        q = self.wq(x).view(B, T, self.nh, self.hd).transpose(1, 2)
+        k = self.wk(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
+        v = self.wv(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
+        q, k = apply_rope(q, freqs_cis), apply_rope(k, freqs_cis)
+        if self.rep > 1:                              # GQA: kv를 헤드 수만큼 복제
+            k = k.repeat_interleave(self.rep, dim=1)
+            v = v.repeat_interleave(self.rep, dim=1)
+        y = F.scaled_dot_product_attention(
+            q, k, v, is_causal=True,
+            dropout_p=self.drop if self.training else 0.0)
+        return self.wo(y.transpose(1, 2).reshape(B, T, C))
+
+
+class SwiGLU(nn.Module):
+    """표 3개(Gate, Up, Down). 파라미터를 맞추려면 폭을 2/3로 줄여야 한다.
+
+        전통 FFN : 2 x 4d^2  = 8d^2   (Up, Down)
+        SwiGLU   : 3 x (8/3)d^2 = 8d^2  (Gate, Up, Down)
+
+    실무에서는 8d/3을 그대로 쓰지 않고 **multiple_of의 배수로 올림**한다.
+    Tensor Core가 특정 크기 배수에서 가장 효율적이기 때문 (study_note/10-FFN).
+    """
+    def __init__(self, C, multiple_of=64):
+        super().__init__()
+        h = int(2 * (4 * C) / 3)
+        h = multiple_of * ((h + multiple_of - 1) // multiple_of)
+        self.w_gate = nn.Linear(C, h, bias=False)
+        self.w_up = nn.Linear(C, h, bias=False)
+        self.w_down = nn.Linear(h, C, bias=False)
+        self.hidden = h
+
+    def forward(self, x):
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class Block(nn.Module):
+    def __init__(self, C, n_head, n_kv_head, drop):
+        super().__init__()
+        self.n1, self.n2 = RMSNorm(C), RMSNorm(C)
+        self.attn = Attention(C, n_head, n_kv_head, drop)
+        self.ffn = SwiGLU(C)
+        self.drop = nn.Dropout(drop)
+
+    def forward(self, x, freqs_cis):
+        x = x + self.drop(self.attn(self.n1(x), freqs_cis))
+        return x + self.drop(self.ffn(self.n2(x)))
+
+
+class GPTv2(nn.Module):
+    """train_gpt.py의 GPT와 **같은 인터페이스**. forward(idx, targets) -> (logits, loss)"""
+    def __init__(self, cfg, drop=0.1):
+        super().__init__()
+        C, T, V, L = (cfg['n_embd'], cfg['block_size'],
+                      cfg['vocab_size'], cfg['n_layer'])
+        H = cfg['n_head']
+        KV = cfg.get('n_kv_head', H)                  # 기본은 GQA 없음(=MHA)
+        self.block_size = T
+        self.tok_emb = nn.Embedding(V, C)             # pos_emb 없음 — RoPE가 대신한다
+        self.blocks = nn.ModuleList([Block(C, H, KV, drop) for _ in range(L)])
+        self.norm_f = RMSNorm(C)
+        self.head = nn.Linear(C, V, bias=False)
+        self.head.weight = self.tok_emb.weight        # weight tying
+
+        self.register_buffer('freqs_cis',
+                             rope_tables(C // H, T, cfg.get('rope_theta', 10000.0)),
+                             persistent=False)
+        self.apply(self._init)
+        # 깊이가 깊을수록 residual 분산이 커지므로 출력 투영을 1/sqrt(2L)로 줄인다
+        for n, p in self.named_parameters():
+            if n.endswith('wo.weight') or n.endswith('w_down.weight'):
+                nn.init.normal_(p, 0.0, 0.02 / math.sqrt(2 * L))
+
+    def _init(self, m):
+        if isinstance(m, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(m.weight, 0.0, 0.02)
+            if isinstance(m, nn.Linear) and m.bias is not None:
+                nn.init.zeros_(m.bias)
+
+    def forward(self, idx, targets=None):
+        B, T = idx.shape
+        x = self.tok_emb(idx)
+        f = self.freqs_cis[:T]
+        for blk in self.blocks:
+            x = blk(x, f)
+        logits = self.head(self.norm_f(x))
+        if targets is None:
+            return logits, None
+        return logits, F.cross_entropy(logits.view(B * T, -1), targets.view(B * T))
+
+    def grow_positions(self, new_T):
+        """RoPE는 표를 늘릴 필요가 없다 — 주파수 식으로 다시 계산하면 끝.
+
+        v1에서는 pos_emb 행을 새로 만들고 "학습된 0~127행 보존" 같은 고민을 해야 했다
+        (run 05). 여기서는 이 함수 세 줄이 전부다.
+        """
+        hd = self.freqs_cis.shape[1] * 2
+        self.freqs_cis = rope_tables(hd, new_T, device=self.tok_emb.weight.device)
+        self.block_size = new_T
+        return self
+
+    @torch.no_grad()
+    def generate(self, idx, n, temperature=0.8, top_k=50):
+        for _ in range(n):
+            logits, _ = self(idx[:, -self.block_size:])
+            logits = logits[:, -1, :] / temperature
+            v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+            logits[logits < v[:, [-1]]] = -float('inf')
+            idx = torch.cat((idx, torch.multinomial(F.softmax(logits, -1), 1)), 1)
+        return idx

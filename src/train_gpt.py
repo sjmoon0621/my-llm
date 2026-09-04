@@ -35,6 +35,7 @@ from torch.nn import functional as F
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bpe import BPE                                            # noqa: E402
 from progress import Progress                                  # noqa: E402
+from model_v2 import GPTv2                                     # noqa: E402
 
 
 # ─────────────────────────────────────────────────── 모델
@@ -218,8 +219,12 @@ def load_npy(dirpath):
     assert len(tok.vocab) == meta['vocab_size'], "토크나이저와 캐시 불일치"
     print("  캐시 {} · vocab {:,} · {:.3f}자/토큰".format(
         dirpath, meta['vocab_size'], meta['chars_per_token']))
-    print("  책 {:,}권 (val {:,}권, {}권마다 1권)".format(
-        meta['n_books'], meta['n_val_books'], meta['val_every']))
+    # 캐시 생성기마다 키 이름이 다르다 (bpe_books.py=n_books / bpe_corpus.py=n_docs)
+    n_all = meta.get('n_docs', meta.get('n_books'))
+    n_val = meta.get('n_val_docs', meta.get('n_val_books'))
+    print("  문서 {:,}편 (val {:,}편, {}편마다 1편)".format(n_all, n_val, meta['val_every']))
+    if meta.get('sources'):
+        print("  출처: {}".format(", ".join(os.path.basename(x) for x in meta['sources'])))
     return tok, tr, va, meta['chars_per_token']
 
 
@@ -238,6 +243,9 @@ def main():
     p.add_argument('--n-head', type=int, default=8)
     p.add_argument('--block-size', type=int, default=128)
     p.add_argument('--dropout', type=float, default=0.1)
+    p.add_argument('--arch', default='v1', choices=['v1', 'v2'],
+                   help="v1=GPT-2(2019) / v2=Llama계열(RMSNorm·RoPE·SwiGLU·SDPA)")
+    p.add_argument('--n-kv-head', type=int, default=None, help='v2 전용. GQA용 kv 헤드 수')
     p.add_argument('--head-bias', action='store_true',
                    help='출력층에 bias 사용 (기본 False — GGUF 무손실 변환을 위해)')
     # 훈련
@@ -302,8 +310,13 @@ def main():
     # ── 모델
     cfg = dict(n_layer=a.n_layer, n_embd=a.n_embd, n_head=a.n_head,
                block_size=a.block_size, vocab_size=vocab_size,
-               head_bias=a.head_bias)
-    model = GPT(cfg, a.dropout).to(device)
+               head_bias=a.head_bias, arch=a.arch)
+    if a.arch == 'v2' and a.n_kv_head:
+        cfg['n_kv_head'] = a.n_kv_head
+    # cfg에 arch를 넣어두면 04_generate.py 등이 체크포인트만 보고 클래스를 고를 수 있다.
+    # 구 체크포인트(run 01~09)는 키가 없으므로 v1으로 읽힌다.
+    Model = GPTv2 if a.arch == 'v2' else GPT
+    model = Model(cfg, a.dropout).to(device)
     n_params = sum(q.numel() for q in model.parameters())
     n_emb = vocab_size * a.n_embd
 
@@ -322,8 +335,8 @@ def main():
         start_iter, best = ck['iter'] + 1, ck['best_val']
         print("재개: step {}부터 (best val {:.4f})\n".format(start_iter, best))
 
-    print("모델 {:.2f}M · {}층 {}차원 {}헤드 · 임베딩 {:.1f}% · 문맥 {}토큰({:.0f}자) · {}".format(
-        n_params / 1e6, a.n_layer, a.n_embd, a.n_head,
+    print("[{}] 모델 {:.2f}M · {}층 {}차원 {}헤드 · 임베딩 {:.1f}% · 문맥 {}토큰({:.0f}자) · {}".format(
+        a.arch, n_params / 1e6, a.n_layer, a.n_embd, a.n_head,
         n_emb / n_params * 100, a.block_size, a.block_size * cpt, device))
     print("{:,} 스텝 · eval {}마다({}배치) · 스냅샷 {}마다 · 토큰/파라미터 {:.2f}".format(
         a.max_iters, a.eval_interval, a.eval_iters, a.snap_interval,
@@ -430,7 +443,7 @@ def main():
         i, t, v, math.exp(v), v / cpt, v - t) for i, t, v in hist)
     open('{}/manifest.md'.format(OUT), 'w', encoding='utf-8').write(
         MANIFEST.format(
-            run=a.run, data=a.data, tokz=a.tokenizer, V=vocab_size, cpt=cpt,
+            run=a.run, data=a.data, tokz=a.tokenizer, V=vocab_size, cpt=cpt, arch=a.arch,
             ntr=len(train_data), nva=len(val_data), ep=epochs, ve=a.val_every,
             P=n_params / 1e6, embp=n_emb / n_params * 100,
             C=a.n_embd, L=a.n_layer, H=a.n_head, T=a.block_size,
@@ -443,7 +456,9 @@ def main():
     print("manifest: {}/manifest.md".format(OUT))
 
     say("\n=== 여러 프롬프트 ===")
-    for pr in ["그는", "\"", "[성좌", "나는"]:
+    # 코퍼스(도서: 자연과학·기술과학·문학·역사 + 한/영 위키)를 고루 찔러본다.
+    # `[성좌`는 run02~03 웹소설 시절 잔재라 지금은 <unk> 범벅만 나온다.
+    for pr in ["그는", "빛의 속도는", "조선", "The "]:
         say("\n[{!r}]\n  {!r}".format(pr, sample(pr, 180)))
     logf.close()
 
@@ -460,6 +475,7 @@ MANIFEST = """# {run}
 | | |
 |---|---|
 | 파라미터 | {P:.2f}M (임베딩 {embp:.1f}%) |
+| 아키텍처 | **{arch}** |
 | n_embd / n_layer / n_head | {C} / {L} / {H} |
 | block_size | {T}토큰 = {ctx:.0f}자 |
 | dropout | {do} |

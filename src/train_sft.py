@@ -50,6 +50,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bpe import BPE                                            # noqa: E402
 from progress import Progress                                  # noqa: E402
 from train_gpt import GPT                                      # noqa: E402
+from model_v2 import GPTv2                                     # noqa: E402
 
 USER, ASSIST = "<|user|>", "<|assistant|>"
 IGNORE = -100
@@ -77,7 +78,11 @@ def grow_vocab(model, n_new):
 
 
 def grow_positions(model, new_T):
-    """위치 임베딩을 늘린다. 학습된 0~T-1행은 보존하고 뒤만 새로 만든다."""
+    """위치 임베딩을 늘린다 (v1 전용). 학습된 0~T-1행은 보존하고 뒤만 새로 만든다.
+
+    **v2(RoPE)는 이 함수가 필요 없다.** 위치가 표가 아니라 함수라
+    `model.grow_positions(new_T)`가 주파수를 다시 계산하면 끝이고 새 파라미터가 0개다.
+    """
     pos = model.pos_emb.weight.data
     T, C = pos.shape
     if new_T <= T:
@@ -153,10 +158,12 @@ def main():
     meta = ck['tokenizer']
     tok = BPE([tuple(m) for m in meta['merges']], list(meta['vocab']))
     cpt = ck.get('chars_per_token', 1.0)
-    model = GPT(ck['cfg'], drop=a.dropout).to(device)
+    arch = ck['cfg'].get('arch', 'v1')      # 구 체크포인트(run 01~09)엔 키가 없다
+    Model = GPTv2 if arch == 'v2' else GPT
+    model = Model(ck['cfg'], drop=a.dropout).to(device)
     model.load_state_dict(ck['model'])
-    print("  {:.2f}M · vocab {:,} · block {} · val {:.4f}".format(
-        sum(q.numel() for q in model.parameters()) / 1e6,
+    print("  [{}] {:.2f}M · vocab {:,} · block {} · val {:.4f}".format(
+        arch, sum(q.numel() for q in model.parameters()) / 1e6,
         ck['cfg']['vocab_size'], ck['cfg']['block_size'], ck.get('val', float('nan'))))
 
     # ── 확장 ①: 특수 토큰
@@ -170,12 +177,17 @@ def main():
     # ── 확장 ②: 위치
     old_T = ck['cfg']['block_size']
     if a.block_size > old_T:
-        model = grow_positions(model, a.block_size)
-        print("  pos_emb {} -> {}  (0~{}행 보존, {}~{}행 신규)".format(
-            old_T, a.block_size, old_T - 1, old_T, a.block_size - 1))
+        if arch == 'v2':
+            model.grow_positions(a.block_size)      # RoPE — 주파수 재계산
+            print("  RoPE 문맥 {} -> {}  (새 파라미터 0개)".format(old_T, a.block_size))
+        else:
+            model = grow_positions(model, a.block_size)
+            print("  pos_emb {} -> {}  (0~{}행 보존, {}~{}행 신규)".format(
+                old_T, a.block_size, old_T - 1, old_T, a.block_size - 1))
     cfg = dict(ck['cfg'])
     cfg['vocab_size'] = len(tok.vocab)
     cfg['block_size'] = a.block_size
+    cfg['arch'] = arch
     n_params = sum(q.numel() for q in model.parameters())
 
     # ── 데이터
