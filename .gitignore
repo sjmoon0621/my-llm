@@ -22,3 +22,11 @@ study_note/pdfs/
 __pycache__/
 *.pyc
 .DS_Store
+
+# ── 세션 기록 (대화 로그, 13MB+)
+*.jsonl
+# ── 에디터 UI 상태 (계속 바뀜)
+.obsidian/workspace.json
+
+# ── 시각화 산출물 (visualize/viz.py 로 재생성)
+visualize/out/
