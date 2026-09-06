@@ -401,9 +401,10 @@ def main():
                     (time.time() - t0) / 60))
             say("  -> " + repr(sample('그는')))
 
-            torch.save({**base, 'model': model.state_dict(),
-                        'optimizer': opt.state_dict(), 'iter': it,
-                        'best_val': best}, '{}/last.pt'.format(OUT))
+            # ⚠️ best를 **먼저** 갱신하고 last.pt를 저장한다.
+            #    순서가 반대면 last.pt의 best_val이 한 박자 낡아,
+            #    --resume 시 낡은 기준으로 판정해 진짜 best.pt를 덮어쓴다.
+            #    (run14 실측: last.pt 3.4580 vs 실제 best 3.3937)
             if L['val'] < best:
                 best, bad = L['val'], 0
                 torch.save({**base, 'model': model.state_dict(),
@@ -413,6 +414,9 @@ def main():
                 if bad >= a.patience:
                     say("\n[early stop] val이 {}회 연속 개선 없음".format(a.patience))
                     break
+            torch.save({**base, 'model': model.state_dict(),
+                        'optimizer': opt.state_dict(), 'iter': it,
+                        'best_val': best}, '{}/last.pt'.format(OUT))
             if it > 0 and it % a.snap_interval == 0:
                 torch.save({**base, 'model': model.state_dict(), 'iter': it,
                             'val': L['val']}, '{}/snap_{}.pt'.format(OUT, it))

@@ -24,6 +24,7 @@ from torch.nn import functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bpe import BPE                                            # noqa: E402
+from model_v2 import GPTv2                                    # noqa: E402
 from train_gpt import GPT, CharTok                             # noqa: E402
 
 STATE = {}
@@ -141,10 +142,13 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get('Content-Length', 0))
             req = json.loads(self.rfile.read(n) or b'{}')
             t0 = time.time()
+            def num(key, default, cast):
+                v = req.get(key)
+                return default if v is None else cast(v)   # 빈 입력 칸 -> null
             text, ntok, stopped = generate(
-                req.get('prompt', ''), int(req.get('n', 250)),
-                float(req.get('temp', 0.7)), int(req.get('top_k', 50)),
-                float(req.get('rep', 1.2)))
+                req.get('prompt', ''), num('n', 250, int),
+                num('temp', 0.7, float), num('top_k', 50, int),
+                num('rep', 1.2, float))
             print("  [{:.1f}s] {!r} -> {}토큰".format(
                 time.time() - t0, req.get('prompt', '')[:30], ntok), flush=True)
             self._send(200, json.dumps(
@@ -163,11 +167,16 @@ def main():
     ap.add_argument('--host', default='127.0.0.1',
                     help='0.0.0.0 이면 같은 네트워크의 폰에서도 접속 가능')
     ap.add_argument('--name', default=None)
+    ap.add_argument('--device', default='cpu', choices=['cpu', 'mps'],
+                    help="기본 cpu. 생성은 배치 1 x 토큰 1이라 행렬곱이 작아 "
+                         "GPU 이점이 없고, 토큰마다 커널을 띄우는 비용이 더 크다. "
+                         "11M 모델 실측: cpu 75 tok/s vs mps 6.5 tok/s "
+                         "(훈련이 MPS를 쓰는 중이면 격차가 더 벌어진다)")
     ap.add_argument('--base', action='store_true',
                     help='채팅 템플릿 없이 이어쓰기 (사전학습 모델용)')
     a = ap.parse_args()
 
-    dev = 'mps' if torch.backends.mps.is_available() else 'cpu'
+    dev = a.device if (a.device == 'cpu' or torch.backends.mps.is_available()) else 'cpu'
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False)
     meta = ck.get('tokenizer')
     if meta is None:
@@ -178,7 +187,9 @@ def main():
     else:
         tok = CharTok(meta['vocab'][1:])
 
-    model = GPT(ck['cfg'], drop=0.0).to(dev)
+    # 체크포인트가 아키텍처를 들고 있다 (run 01~09는 키가 없어 v1으로 읽힌다)
+    arch = ck['cfg'].get('arch', 'v1')
+    model = (GPTv2 if arch == 'v2' else GPT)(ck['cfg'], drop=0.0).to(dev)
     model.load_state_dict(ck['model'])
     model.eval()
 
