@@ -102,19 +102,39 @@ def grow_positions(model, new_T):
 
 
 # ─────────────────────────────────────────── 데이터
+def turns_of(p):
+    """단일 턴({question, answer})과 다중 턴({turns:[{q,a},...]})을 같은 모양으로."""
+    if 'turns' in p:
+        return [(t['q'], t['a']) for t in p['turns']]
+    return [(p['question'], p['answer'])]
+
+
 def build(pairs, tok, uid, aid, eot, block, verbose=True):
-    """(x, y) 배열을 만든다. y의 마스킹된 자리는 IGNORE."""
+    """(x, y) 배열을 만든다. y의 마스킹된 자리는 IGNORE.
+
+    다중 턴은 턴을 이어붙이고 **답변마다 따로** 마스크를 잡는다:
+
+        [uid] q1 [aid] a1 [eot] [uid] q2 [aid] a2 [eot]
+              ~~~~~~~~  ^^^^^^^       ~~~~~~~~  ^^^^^^^
+              무시       학습          무시       학습
+
+    질문을 무시하는 이유는 단일 턴과 같다 — 질문을 생성하는 법이 아니라
+    **답하는 법**을 배워야 한다. 2턴째 질문도 마찬가지로 무시한다.
+    """
     X, Y, skipped = [], [], 0
+    n_multi = 0
     for p in pairs:
-        q = tok.encode(p['question'])
-        a = tok.encode(p['answer'])
-        ids = [uid] + q + [aid] + a + [eot]
+        ts = turns_of(p)
+        n_multi += len(ts) > 1
+        ids, tgt = [], []
+        for q_s, a_s in ts:
+            q = tok.encode(q_s)
+            a = tok.encode(a_s)
+            ids += [uid] + q + [aid] + a + [eot]
+            tgt += [IGNORE] * (1 + len(q) + 1) + a + [eot]
         if len(ids) > block + 1:
             skipped += 1
             continue
-        # 답변 토큰 + eot 에만 loss
-        n_head = 1 + len(q) + 1                            # <|user|> + 질문 + <|assistant|>
-        tgt = [IGNORE] * n_head + a + [eot]
         x = ids[:-1]
         y = tgt[1:]                                        # 한 칸 밀기
         assert len(x) == len(y)
@@ -122,7 +142,8 @@ def build(pairs, tok, uid, aid, eot, block, verbose=True):
         X.append(np.array(x + [eot] * pad, dtype=np.int32))
         Y.append(np.array(y + [IGNORE] * pad, dtype=np.int32))
     if verbose:
-        print("  {:,}쌍 사용 / {:,}쌍 제외 (block {} 초과)".format(len(X), skipped, block))
+        print("  {:,}개 사용 / {:,}개 제외 (block {} 초과) · 다중 턴 {:,}개".format(
+            len(X), skipped, block, n_multi))
     return np.stack(X), np.stack(Y)
 
 
