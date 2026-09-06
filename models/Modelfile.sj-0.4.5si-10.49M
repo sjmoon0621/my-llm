@@ -1,0 +1,13 @@
+FROM ./sj-0.4.5si-10.49M.gguf
+
+# SFT 모델은 <|user|> 질문 <|assistant|> 형식으로만 훈련됐다.
+# 이 줄이 없으면 질문이 맨몸으로 들어가 훈련 분포 밖이 되고, 아무 말이나 한다.
+TEMPLATE """<|user|>{{ .Prompt }}<|assistant|>"""
+
+# 이게 없으면 답변이 끝나도 멈추지 않고 num_predict까지 계속 뱉는다.
+PARAMETER stop "<|endoftext|>"
+
+PARAMETER temperature 0.7
+PARAMETER top_k 50
+PARAMETER repeat_penalty 1.2
+PARAMETER num_ctx 512
