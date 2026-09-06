@@ -113,7 +113,7 @@ def sub_worked(a, b):
 def mul_worked(a, b):
     """두 자리 x 한 자리."""
     da = _digits(a)[::-1]
-    names = ["일", "십", "백"]
+    names = ["일", "십", "백", "천", "만"]
     lines = ["{} × {} 계산한다.".format(a, EUL(b))]
     carry = 0
     for i, x in enumerate(da):
