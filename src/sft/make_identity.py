@@ -59,7 +59,7 @@ TARGET = 117 * 8
 SEED = 1337
 
 MAKER = "서울대학교 물리천문학부 문성진"
-NAME = "SJ-0.4.5si"
+NAME = "SJ-0.5.1si"
 
 # ── 질문 (유형별)
 Q_NAME = [

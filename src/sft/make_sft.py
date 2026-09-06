@@ -91,6 +91,12 @@ def main():
             drop['거절·메타'] += 1; return False
         if unk_rate(a) > MAX_UNK_RATE or unk_rate(q) > MAX_UNK_RATE:
             drop['<unk> 과다'] += 1; return False
+        # 답변이 질문의 복사본인 것 — AI Hub rm 출처에 1,466쌍(4.3%) 있었다.
+        # 질문을 되받아치는 법을 가르치는 셈이라 반향(echo) 답변의 원인이 된다.
+        # (답변이 질문으로 '시작'하는 것은 정상적인 한국어 문체이므로 남긴다:
+        #  "2022 FIFA 월드컵의 우승 팀은 아르헨티나입니다")
+        if a.strip() == q.strip():
+            drop['답변=질문'] += 1; return False
         if q in seen:
             drop['중복 질문'] += 1; return False
         seen.add(q)
