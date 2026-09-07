@@ -59,16 +59,23 @@ def rope_tables(head_dim, max_T, theta=10000.0, device=None):
     return torch.polar(torch.ones_like(freqs), freqs)   # 복소수 e^(i·freq)
 
 
-def apply_rope(x, freqs_cis):
+def apply_rope(x, freqs_cis, pos=0):
     """x: (B, H, T, hd) 를 위치에 따라 회전시킨다. **복소수 곱으로 한 번에.**
 
     2D 회전은 복소수 곱셈과 같다:  (a + bi) * (cos + i·sin)
     직관적인 `stack`+`flatten` 구현은 메모리를 두 번 재배치해 MPS에서 15.1ms가 걸렸다.
     복소수로 하면 **1.1ms** — 14배 빠르다. (q·k 양쪽에 적용하므로 스텝당 28ms 절약)
+
+    ⚠️ `pos`는 KV 캐시를 쓸 때 필수다. 캐시가 있으면 한 번에 토큰 **하나**만
+    넣으므로 T=1이 되는데, pos 없이는 항상 위치 0의 회전이 적용된다.
+    실제로는 위치 300인 토큰에 위치 0의 회전을 걸어도 **출력은 그럴싸하게 나오고
+    품질만 조용히 나빠진다.** GGUF에서 rope 규약이 틀려도 top-1이 100% 일치했던
+    것과 같은 종류의 함정이라, test_kv_cache.py로 반드시 대조한다.
     """
     T = x.shape[2]
     xc = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
-    return torch.view_as_real(xc * freqs_cis[:T].view(1, 1, T, -1)).flatten(-2).type_as(x)
+    f = freqs_cis[pos:pos + T].view(1, 1, T, -1)
+    return torch.view_as_real(xc * f).flatten(-2).type_as(x)
 
 
 class Attention(nn.Module):
@@ -84,19 +91,46 @@ class Attention(nn.Module):
         self.wo = nn.Linear(C, C, bias=False)
         self.drop = drop
 
-    def forward(self, x, freqs_cis):
+    def forward(self, x, freqs_cis, cache=None, pos=0):
+        """cache가 주어지면 (k, v)를 이어붙이고 갱신된 캐시를 함께 돌려준다.
+
+        인과 마스킹 덕에 과거 토큰의 k/v는 **뒤에 뭐가 붙어도 변하지 않는다.**
+        캐시가 성립하는 유일한 근거다 (양방향 어텐션이면 불가능하다).
+        q는 저장하지 않는다 — 이번 예측에만 쓰고 버린다.
+        """
         B, T, C = x.shape
         q = self.wq(x).view(B, T, self.nh, self.hd).transpose(1, 2)
         k = self.wk(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
         v = self.wv(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
-        q, k = apply_rope(q, freqs_cis), apply_rope(k, freqs_cis)
+        q, k = apply_rope(q, freqs_cis, pos), apply_rope(k, freqs_cis, pos)
+        if cache is not None:
+            pk, pv = cache
+            if pk is not None:
+                k = torch.cat([pk, k], dim=2)
+                v = torch.cat([pv, v], dim=2)
+            new_cache = (k, v)                        # 복제 **전**의 것을 저장한다
         if self.rep > 1:                              # GQA: kv를 헤드 수만큼 복제
             k = k.repeat_interleave(self.rep, dim=1)
             v = v.repeat_interleave(self.rep, dim=1)
-        y = F.scaled_dot_product_attention(
-            q, k, v, is_causal=True,
-            dropout_p=self.drop if self.training else 0.0)
-        return self.wo(y.transpose(1, 2).reshape(B, T, C))
+        # ⚠️ is_causal=True는 질의와 키의 길이가 **같다**고 가정한다.
+        #    캐시가 있으면 키가 pos만큼 더 길어서, 질의 0번이 과거 캐시를
+        #    못 보게 가려버린다 (실측: 7토큰씩 넣으면 오차 1.05).
+        #    그래서 캐시 사용 시에는 마스크를 직접 만든다:
+        #      질의 i(절대 위치 pos+i)는 키 j <= pos+i 를 볼 수 있다.
+        klen = k.shape[2]
+        if cache is None or klen == T:
+            y = F.scaled_dot_product_attention(
+                q, k, v, is_causal=True,
+                dropout_p=self.drop if self.training else 0.0)
+        elif T == 1:                                  # 미래가 없으니 마스크 불필요
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        else:
+            qi = torch.arange(pos, pos + T, device=x.device).unsqueeze(1)
+            kj = torch.arange(klen, device=x.device).unsqueeze(0)
+            m = (kj <= qi).view(1, 1, T, klen)
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=m)
+        y = self.wo(y.transpose(1, 2).reshape(B, T, C))
+        return (y, new_cache) if cache is not None else y
 
 
 class SwiGLU(nn.Module):
@@ -129,9 +163,13 @@ class Block(nn.Module):
         self.ffn = SwiGLU(C)
         self.drop = nn.Dropout(drop)
 
-    def forward(self, x, freqs_cis):
-        x = x + self.drop(self.attn(self.n1(x), freqs_cis))
-        return x + self.drop(self.ffn(self.n2(x)))
+    def forward(self, x, freqs_cis, cache=None, pos=0):
+        if cache is None:
+            x = x + self.drop(self.attn(self.n1(x), freqs_cis))
+            return x + self.drop(self.ffn(self.n2(x)))
+        y, cache = self.attn(self.n1(x), freqs_cis, cache, pos)
+        x = x + self.drop(y)
+        return x + self.drop(self.ffn(self.n2(x))), cache
 
 
 class GPTv2(nn.Module):
@@ -164,16 +202,28 @@ class GPTv2(nn.Module):
             if isinstance(m, nn.Linear) and m.bias is not None:
                 nn.init.zeros_(m.bias)
 
-    def forward(self, idx, targets=None):
+    def forward(self, idx, targets=None, caches=None, pos=0):
+        """caches를 주면 (logits, caches)를 돌려준다. 훈련 경로는 그대로다."""
         B, T = idx.shape
         x = self.tok_emb(idx)
-        f = self.freqs_cis[:T]
-        for blk in self.blocks:
-            x = blk(x, f)
-        logits = self.head(self.norm_f(x))
-        if targets is None:
-            return logits, None
-        return logits, F.cross_entropy(logits.view(B * T, -1), targets.view(B * T))
+        f = self.freqs_cis
+        if caches is None:
+            f = f[:T]
+            for blk in self.blocks:
+                x = blk(x, f)
+            logits = self.head(self.norm_f(x))
+            if targets is None:
+                return logits, None
+            return logits, F.cross_entropy(logits.view(B * T, -1), targets.view(B * T))
+        new = []
+        for blk, c in zip(self.blocks, caches):
+            x, c = blk(x, f, c, pos)
+            new.append(c)
+        return self.head(self.norm_f(x)), new
+
+    def empty_cache(self):
+        """층마다 (k, v) 자리. 첫 호출에서 None이 실제 텐서로 채워진다."""
+        return [(None, None) for _ in self.blocks]
 
     def grow_positions(self, new_T):
         """RoPE는 표를 늘릴 필요가 없다 — 주파수 식으로 다시 계산하면 끝.
@@ -187,11 +237,36 @@ class GPTv2(nn.Module):
         return self
 
     @torch.no_grad()
-    def generate(self, idx, n, temperature=0.8, top_k=50):
+    def generate(self, idx, n, temperature=0.8, top_k=50, use_cache=True, eot=None):
+        """KV 캐시를 쓰면 매 스텝 새 토큰 하나만 계산한다.
+
+        캐시 없이는 토큰마다 전체 시퀀스를 다시 민다 —
+        520토큰 생성이 1+2+...+520 = 135,460 토큰-순전파가 된다(캐시는 520).
+        """
+        if not use_cache:
+            for _ in range(n):
+                logits, _ = self(idx[:, -self.block_size:])
+                idx = torch.cat((idx, self._pick(logits[:, -1, :], temperature, top_k)), 1)
+            return idx
+
+        caches = self.empty_cache()
+        cur, pos = idx, 0
         for _ in range(n):
-            logits, _ = self(idx[:, -self.block_size:])
-            logits = logits[:, -1, :] / temperature
-            v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-            logits[logits < v[:, [-1]]] = -float('inf')
-            idx = torch.cat((idx, torch.multinomial(F.softmax(logits, -1), 1)), 1)
+            if pos + cur.shape[1] > self.block_size:  # 문맥을 넘기면 캐시를 버리고 재시작
+                idx = idx[:, -self.block_size + 1:]
+                caches, cur, pos = self.empty_cache(), idx, 0
+            logits, caches = self(cur, caches=caches, pos=pos)
+            pos += cur.shape[1]
+            cur = self._pick(logits[:, -1, :], temperature, top_k)
+            idx = torch.cat((idx, cur), 1)
+            if eot is not None and bool((cur == eot).all()):
+                break
         return idx
+
+    @staticmethod
+    def _pick(logits, temperature, top_k):
+        logits = logits / temperature
+        if top_k:
+            v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+            logits = logits.masked_fill(logits < v[:, [-1]], -float('inf'))
+        return torch.multinomial(F.softmax(logits, -1), 1)
