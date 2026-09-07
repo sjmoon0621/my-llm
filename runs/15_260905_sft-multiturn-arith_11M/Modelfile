@@ -1,0 +1,7 @@
+FROM ./sj-0.5.1si.gguf
+TEMPLATE """<|user|>{{ .Prompt }}<|assistant|>"""
+PARAMETER stop "<|endoftext|>"
+PARAMETER temperature 0.7
+PARAMETER top_k 50
+PARAMETER repeat_penalty 1.2
+PARAMETER num_ctx 1024
