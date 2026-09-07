@@ -109,7 +109,7 @@ def turns_of(p):
     return [(p['question'], p['answer'])]
 
 
-def build(pairs, tok, uid, aid, eot, block, verbose=True):
+def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None):
     """(x, y) 배열을 만든다. y의 마스킹된 자리는 IGNORE.
 
     다중 턴은 턴을 이어붙이고 **답변마다 따로** 마스크를 잡는다:
@@ -138,13 +138,81 @@ def build(pairs, tok, uid, aid, eot, block, verbose=True):
         x = ids[:-1]
         y = tgt[1:]                                        # 한 칸 밀기
         assert len(x) == len(y)
-        pad = block - len(x)
+        pad = (pad_to or len(x)) - len(x)
         X.append(np.array(x + [eot] * pad, dtype=np.int32))
         Y.append(np.array(y + [IGNORE] * pad, dtype=np.int32))
     if verbose:
         print("  {:,}개 사용 / {:,}개 제외 (block {} 초과) · 다중 턴 {:,}개".format(
             len(X), skipped, block, n_multi))
-    return np.stack(X), np.stack(Y)
+    return (np.stack(X), np.stack(Y)) if pad_to else (X, Y)
+
+
+class PoolBatcher:
+    """길이가 비슷한 것끼리 배치로 묶어 패딩 낭비를 줄인다.
+
+    고정 패딩(block=1024)에서는 실제 내용이 배치의 29%뿐이다 — 중앙값이
+    323토큰인데 전부 1024로 늘려 놓기 때문이다. 나머지 71%는 <|endoftext|>를
+    GPU에 통과시키는 데 쓰인다. loss는 마스킹되니 품질에는 영향이 없지만
+    계산은 그대로 다 한다.
+
+    **왜 전부 정렬하지 않는가.** 전역 정렬은 패딩을 0에 가깝게 만들지만
+    배치 하나가 한 종류의 데이터로만 채워진다 — 짧은 배치는 산술·사실 QnA,
+    긴 배치는 위키 서술. 그러면 한 스텝의 그래디언트가 한 도메인만 보게 되어
+    배치의 존재 이유인 노이즈 평균화가 깨진다.
+
+    그래서 정렬을 **풀 안에서만** 한다. 전체를 섞고 pool개씩 끊어 그 안에서만
+    길이순으로 정렬해 배치를 만든 뒤, 만들어진 배치들의 순서를 다시 섞는다.
+    풀 안에는 길이가 뒤섞여 있으니 내용 편향은 작고, 패딩 절감은 대부분 남는다.
+
+    패딩 길이는 multiple의 배수로 올린다. 배치마다 T가 다르면 MPS가 커널을
+    다시 컴파일하는데, 64 단위로 뭉치면 T의 종류가 block/64개로 준다.
+    """
+
+    def __init__(self, X, Y, batch_size, eot, pool_batches=50, multiple=64, seed=1337):
+        self.X, self.Y, self.B, self.eot = X, Y, batch_size, eot
+        self.pool = pool_batches * batch_size
+        self.mult = multiple
+        self.rng = np.random.default_rng(seed)
+        self.queue = []
+
+    def _refill(self):
+        idx = self.rng.permutation(len(self.X))
+        out = []
+        for s in range(0, len(idx) - self.B + 1, self.pool):
+            pool = idx[s:s + self.pool]
+            pool = pool[np.argsort([len(self.X[i]) for i in pool], kind='stable')]
+            for b in range(0, len(pool) - self.B + 1, self.B):   # 자투리는 버린다
+                out.append(pool[b:b + self.B])
+        self.rng.shuffle(out)
+        self.queue = out
+
+    def steps_per_epoch(self):
+        n, tot = len(self.X), 0
+        for s in range(0, n - self.B + 1, self.pool):
+            tot += min(self.pool, n - s) // self.B
+        return max(1, tot)
+
+    def padded_tokens(self):
+        """한 epoch 동안 GPU를 통과하는 토큰 수(패딩 포함). 큐를 채워 두고 센다."""
+        self._refill()
+        return sum(self._T(ix) * self.B for ix in self.queue)
+
+    def _T(self, ix):
+        T = max(len(self.X[i]) for i in ix)
+        return -(-T // self.mult) * self.mult
+
+    def next(self):
+        if not self.queue:
+            self._refill()
+        ix = self.queue.pop()
+        T = self._T(ix)
+        x = np.full((len(ix), T), self.eot, dtype=np.int64)
+        y = np.full((len(ix), T), IGNORE, dtype=np.int64)
+        for r, i in enumerate(ix):
+            n = len(self.X[i])
+            x[r, :n] = self.X[i]
+            y[r, :n] = self.Y[i]
+        return torch.from_numpy(x), torch.from_numpy(y)
 
 
 def main():
@@ -163,6 +231,10 @@ def main():
     p.add_argument('--eval-interval', type=int, default=200)
     p.add_argument('--eval-iters', type=int, default=20)
     p.add_argument('--n-val', type=int, default=500)
+    p.add_argument('--no-bucket', dest='bucket', action='store_false',
+                   help='길이 버킷팅 끄기 — 모든 시퀀스를 block_size로 패딩(구 동작)')
+    p.add_argument('--pool-batches', type=int, default=50,
+                   help='버킷팅 풀 크기(배치 단위). 클수록 패딩↓ 배치 내용 편향↑')
     p.add_argument('--patience', type=int, default=5)
     p.add_argument('--resume', action='store_true')
     p.add_argument('--progress', default='auto',
@@ -188,12 +260,25 @@ def main():
         ck['cfg']['vocab_size'], ck['cfg']['block_size'], ck.get('val', float('nan'))))
 
     # ── 확장 ①: 특수 토큰
-    uid, aid = len(tok.vocab), len(tok.vocab) + 1
-    tok.vocab = list(tok.vocab) + [USER, ASSIST]
-    tok.stoi = {t: i for i, t in enumerate(tok.vocab)}
-    model = grow_vocab(model, 2)
-    print("  vocab {:,} -> {:,}  ({}={}, {}={})".format(
-        uid, len(tok.vocab), USER, uid, ASSIST, aid))
+    # ⚠️ 이미 SFT를 마친 체크포인트라면 특수 토큰이 **이미 있다.** 그때 또 늘리면
+    #    모델은 5206에 반응하도록 배웠는데 훈련은 5208을 쓰게 되어 학습이 무의미해진다.
+    #    (run09~15는 전부 사전학습 체크포인트에서 시작해 이 경우가 없었다.
+    #     SFT -> SFT로 이어받는 run19에서 처음 드러났다.)
+    if ck.get('special'):
+        uid, aid = ck['special']['user'], ck['special']['assistant']
+        need = max(uid, aid) + 1 - len(tok.vocab)
+        if need > 0:                                # 토크나이저에만 없으면 자리를 채운다
+            tok.vocab = list(tok.vocab) + [USER, ASSIST][:need]
+            tok.stoi = {t: i for i, t in enumerate(tok.vocab)}
+        print("  기존 특수 토큰 재사용 ({}={}, {}={}) — vocab {:,} 유지".format(
+            USER, uid, ASSIST, aid, len(tok.vocab)))
+    else:
+        uid, aid = len(tok.vocab), len(tok.vocab) + 1
+        tok.vocab = list(tok.vocab) + [USER, ASSIST]
+        tok.stoi = {t: i for i, t in enumerate(tok.vocab)}
+        model = grow_vocab(model, 2)
+        print("  vocab {:,} -> {:,}  ({}={}, {}={})".format(
+            uid, len(tok.vocab), USER, uid, ASSIST, aid))
 
     # ── 확장 ②: 위치
     old_T = ck['cfg']['block_size']
@@ -225,19 +310,38 @@ def main():
         print("  출처 비중: {}".format(
             {k: "{:.2f}%".format(v / len(pairs) * 100) for k, v in c.most_common()}))
     val_pairs, train_pairs = pairs[:a.n_val], pairs[a.n_val:]
-    Xtr, Ytr = build(train_pairs, tok, uid, aid, tok.eot_id, a.block_size)
-    Xva, Yva = build(val_pairs, tok, uid, aid, tok.eot_id, a.block_size, verbose=False)
-    n_loss = int((Ytr != IGNORE).sum())
+    Xtr, Ytr = build(train_pairs, tok, uid, aid, tok.eot_id, a.block_size,
+                     pad_to=None if a.bucket else a.block_size)
+    Xva, Yva = build(val_pairs, tok, uid, aid, tok.eot_id, a.block_size,
+                     pad_to=a.block_size, verbose=False)   # val은 늘 고정 — 값 비교용
+    batcher = None
+    if a.bucket:
+        batcher = PoolBatcher(Xtr, Ytr, a.batch_size, tok.eot_id,
+                              pool_batches=a.pool_batches)
+        steps_per_epoch = batcher.steps_per_epoch()
+        n_loss = sum(int((y != IGNORE).sum()) for y in Ytr)
+        n_proc = batcher.padded_tokens()
+        n_fixed = steps_per_epoch * a.batch_size * a.block_size
+    else:
+        steps_per_epoch = max(1, len(Xtr) // a.batch_size)
+        n_loss = int((Ytr != IGNORE).sum())
+        n_proc = n_fixed = Xtr.size
     print("  train {:,}쌍 / val {:,}쌍".format(len(Xtr), len(Xva)))
     print("  처리 토큰 {:,} · **학습 토큰 {:,}** ({:.0f}%가 답변)".format(
-        Xtr.size, n_loss, n_loss / Xtr.size * 100))
+        n_proc, n_loss, n_loss / n_proc * 100))
+    if batcher:
+        print("  길이 버킷팅 ON · 풀 {:,}개({} 배치) · 고정 패딩 대비 {:.0f}% 절감".format(
+            batcher.pool, a.pool_batches, (1 - n_proc / n_fixed) * 100))
 
-    steps_per_epoch = max(1, len(Xtr) // a.batch_size)
+    steps_per_epoch = max(1, steps_per_epoch)
     max_iters = int(a.epochs * steps_per_epoch)
     max_iters = int(math.ceil(max_iters / a.eval_interval) * a.eval_interval)
     print("  {:,} 스텝 ({:.1f} epoch)\n".format(max_iters, max_iters / steps_per_epoch))
 
     def get_batch(split):
+        if split == 'train' and batcher is not None:
+            xb, yb = batcher.next()
+            return xb.to(device), yb.to(device)
         X, Y = (Xtr, Ytr) if split == 'train' else (Xva, Yva)
         ix = np.random.randint(len(X), size=a.batch_size)
         return (torch.from_numpy(X[ix].astype(np.int64)).to(device),
