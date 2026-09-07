@@ -8,8 +8,10 @@ v2는 RMSNorm·RoPE·SwiGLU라 llama.cpp의 `llama` 아키텍처로 나가야 �
 ────────────────────────────────────────────────────────────────
 v1보다 오히려 쉬운 이유
 ────────────────────────────────────────────────────────────────
-v1은 헤드마다 Linear가 따로라 GPT-2의 융합 QKV로 **합쳐야** 했다.
-v2는 처음부터 wq/wk/wv가 융합돼 있고, llama도 q/k/v를 따로 둔다 -> **이름만 바꾸면 끝.**
+v1은 **헤드마다** Linear가 따로라(heads.0.key, heads.1.key, ...) GPT-2의 융합 QKV
+하나로 **합쳐야** 했다.
+v2는 wq/wk/wv가 각각 하나씩(헤드 전체를 한 번에 처리)이고, llama도 q/k/v를 따로 두므로
+-> **이름만 바꾸면 끝.** (셋을 하나로 융합한 형태는 아니다 — 그건 별개의 최적화다)
 
   tok_emb.weight            -> token_embd.weight
   blocks.N.n1.weight        -> blk.N.attn_norm.weight

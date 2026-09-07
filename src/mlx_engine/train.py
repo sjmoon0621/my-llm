@@ -211,8 +211,10 @@ def main():
                     L['val'] / cpt, L['val'] - L['train'], (time.time() - t0) / 60))
             say("  -> " + repr(sample('그는')))
 
-            save_ckpt('{}/last.safetensors'.format(OUT), model,
-                      {**base, 'iter': it, 'best_val': best}, opt)
+            # ⚠️ best를 **먼저** 갱신하고 last를 저장한다.
+            #    순서가 반대면 last의 best_val이 한 박자 낡아,
+            #    --resume 시 낡은 기준으로 판정해 진짜 best를 덮어쓴다.
+            #    (train_gpt.py에서 실측한 버그: last 3.4580 vs 실제 best 3.3937)
             if L['val'] < best:
                 best, bad = L['val'], 0
                 save_ckpt('{}/best.safetensors'.format(OUT), model,
@@ -222,6 +224,8 @@ def main():
                 if bad >= a.patience:
                     say("\n[early stop] val이 {}회 연속 개선 없음".format(a.patience))
                     break
+            save_ckpt('{}/last.safetensors'.format(OUT), model,
+                      {**base, 'iter': it, 'best_val': best}, opt)
             if it > 0 and it % a.snap_interval == 0:
                 save_ckpt('{}/snap_{}.safetensors'.format(OUT, it), model,
                           {**base, 'iter': it, 'val': L['val']})
