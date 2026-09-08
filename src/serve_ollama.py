@@ -216,6 +216,24 @@ def allowed(ip):
     return True
 
 
+UNK = "<unk>"
+
+
+def strip_unk(buf, last):
+    """buf에서 <unk>를 지우고 (내보낼 것, 남길 꼬리)를 돌려준다.
+
+    스트림 조각이 "<un" 에서 끊길 수 있으므로, <unk>의 접두사가 될 수 있는
+    꼬리는 내보내지 않고 다음 조각까지 들고 있는다. last=True면 전부 비운다.
+    """
+    buf = buf.replace(UNK, '')
+    if last:
+        return buf, ''
+    for k in range(len(UNK) - 1, 0, -1):        # "<unk" "<un" "<u" "<"
+        if buf.endswith(UNK[:k]):
+            return buf[:-k], buf[-k:]
+    return buf, ''
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
@@ -271,6 +289,7 @@ class H(BaseHTTPRequestHandler):
                                     {"Content-Type": "application/json"})
         t0 = time.time()
         got = 0
+        buf = ''
         try:
             up = urllib.request.urlopen(rq, timeout=180)
         except urllib.error.URLError:
@@ -290,6 +309,13 @@ class H(BaseHTTPRequestHandler):
                 except ValueError:
                     continue
                 piece = (d.get('message') or {}).get('content', '')
+                # Ollama의 options에는 특정 토큰을 막는 항목이 없다. GGUF 어휘에
+                # <unk>가 그대로 있어서 그게 글자로 흘러나온다 — 여기서 지운다.
+                # 토큰 경계와 스트림 조각 경계가 다르므로 꼬리를 물고 있는다.
+                if piece:
+                    buf += piece
+                    out, buf = strip_unk(buf, last=False)
+                    piece = out
                 if piece:
                     chunk = piece.encode()
                     self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
@@ -297,6 +323,11 @@ class H(BaseHTTPRequestHandler):
                     got += len(piece)
                 if d.get('done'):
                     break
+            tail, _ = strip_unk(buf, last=True)         # 남은 꼬리를 비운다
+            if tail:
+                chunk = tail.encode()
+                self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                got += len(tail)
             self.wfile.write(b"0\r\n\r\n")
         except (BrokenPipeError, ConnectionResetError):
             pass                                  # 사용자가 창을 닫은 경우

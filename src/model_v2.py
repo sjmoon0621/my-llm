@@ -237,7 +237,8 @@ class GPTv2(nn.Module):
         return self
 
     @torch.no_grad()
-    def generate(self, idx, n, temperature=0.8, top_k=50, use_cache=True, eot=None):
+    def generate(self, idx, n, temperature=0.8, top_k=50, use_cache=True, eot=None,
+                 ban=None):
         """KV 캐시를 쓰면 매 스텝 새 토큰 하나만 계산한다.
 
         캐시 없이는 토큰마다 전체 시퀀스를 다시 민다 —
@@ -246,7 +247,7 @@ class GPTv2(nn.Module):
         if not use_cache:
             for _ in range(n):
                 logits, _ = self(idx[:, -self.block_size:])
-                idx = torch.cat((idx, self._pick(logits[:, -1, :], temperature, top_k)), 1)
+                idx = torch.cat((idx, self._pick(logits[:, -1, :], temperature, top_k, ban)), 1)
             return idx
 
         caches = self.empty_cache()
@@ -257,15 +258,26 @@ class GPTv2(nn.Module):
                 caches, cur, pos = self.empty_cache(), idx, 0
             logits, caches = self(cur, caches=caches, pos=pos)
             pos += cur.shape[1]
-            cur = self._pick(logits[:, -1, :], temperature, top_k)
+            cur = self._pick(logits[:, -1, :], temperature, top_k, ban)
             idx = torch.cat((idx, cur), 1)
             if eot is not None and bool((cur == eot).all()):
                 break
         return idx
 
     @staticmethod
-    def _pick(logits, temperature, top_k):
+    def _pick(logits, temperature, top_k, ban=None):
+        """ban에 준 토큰 id는 절대 뽑히지 않는다.
+
+        <unk>를 막는 데 쓴다. 코퍼스에 <unk>가 0.120% 섞여 있어서 모델이
+        그 빈도 그대로 뱉는다(250토큰 답변의 25%에 최소 하나). 고장이 아니라
+        훈련 분포를 재현하는 것이지만, 출력에 <unk>가 보여서 좋을 일은 없다.
+        막으면 차선 토큰이 나온다 — 영향받는 건 생성 토큰의 0.12%뿐이다.
+
+        근본 해결은 토크나이저 쪽이다(notes/17).
+        """
         logits = logits / temperature
+        if ban is not None:
+            logits[:, ban] = -float('inf')          # top_k보다 **먼저** 막아야 한다
         if top_k:
             v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
             logits = logits.masked_fill(logits < v[:, [-1]], -float('inf'))

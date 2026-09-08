@@ -223,6 +223,8 @@ def main():
             f.write('PARAMETER stop "<|endoftext|>"\n')
         f.write('PARAMETER temperature 0.7\nPARAMETER top_k 50\n')
         f.write('PARAMETER repeat_penalty 1.2\n')
+        # <unk>는 여기서 못 막는다 — Ollama의 PARAMETER에 특정 토큰을 죽이는
+        # 항목이 없다. serve_ollama.py가 스트림에서 글자로 걷어낸다(notes/17).
         f.write('PARAMETER num_ctx {}\n'.format(cfg['block_size']))
     print("-> {}".format(mf))
     print("\n다음:")

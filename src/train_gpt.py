@@ -236,6 +236,10 @@ def main():
     p.add_argument('--tokenizer', default='data/tokenizer/bpe_4096.json',
                    help="BPE json 경로, 또는 'none'이면 char-level")
     p.add_argument('--resume', action='store_true')
+    p.add_argument('--init', default=None,
+                   help='다른 체크포인트의 가중치로 시작한다(이어서 사전학습). '
+                        '--resume과 달리 optimizer/스텝은 새로 시작하고, '
+                        'block_size를 바꿔도 된다 — v2는 RoPE 표를 다시 계산하면 끝이다.')
     p.add_argument('--val-every', type=int, default=20, help='N편마다 1편을 val로')
     # 모델
     p.add_argument('--n-layer', type=int, default=6)
@@ -327,6 +331,22 @@ def main():
                             lr=a.lr, betas=(0.9, 0.95))
 
     start_iter, best, bad = 0, 1e9, 0
+    if a.init:
+        # 이어서 사전학습. 문맥을 늘릴 때 쓴다(256 -> 512).
+        # v2의 freqs_cis는 등록 버퍼라 state_dict에 들어 있다. 그대로 로드하면
+        # 새로 만든 긴 표가 짧은 표로 덮여 버리므로 빼고 넣는다.
+        src = torch.load(a.init, map_location=device, weights_only=False)
+        old_T = src['cfg']['block_size']
+        sd = {k: v for k, v in src['model'].items() if 'freqs_cis' not in k}
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        if unexpected or any('freqs_cis' not in k for k in missing):
+            raise SystemExit("가중치가 안 맞는다. 구조를 확인할 것:\n"
+                             "  missing={}\n  unexpected={}".format(missing, unexpected))
+        print("이어서 사전학습: {}".format(a.init))
+        print("  문맥 {} -> {}{}".format(
+            old_T, a.block_size,
+            "  (RoPE 재계산 · 새 파라미터 0개)" if a.arch == 'v2' else ""))
+        print("  optimizer는 새로 시작 · best val은 이 런에서 다시 잡는다\n")
     if a.resume and os.path.exists('{}/last.pt'.format(OUT)):
         ck = torch.load('{}/last.pt'.format(OUT), map_location=device,
                         weights_only=False)
