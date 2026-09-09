@@ -219,7 +219,13 @@ def main():
     with open(mf, 'w', encoding='utf-8') as f:
         f.write('FROM ./{}\n'.format(os.path.basename(out_path)))
         if special:
-            f.write('TEMPLATE """<|user|>{{ .Prompt }}<|assistant|>"""\n')
+            # 다중 턴: .Messages를 순회해 <|user|>q<|assistant|>a<|endoftext|> 로 이어붙인다.
+            # {{ .Prompt }}를 쓰면 마지막 질문만 들어가서 run15~ 의 다중 턴 훈련이 죽는다.
+            # raw:true로 직접 조립하면 특수 토큰이 문자열로 취급되므로 템플릿이 필수다.
+            f.write('TEMPLATE """{{- range .Messages }}'
+                    '{{- if eq .Role "user" }}<|user|>{{ .Content }}<|assistant|>'
+                    '{{- else }}{{ .Content }}<|endoftext|>{{- end }}{{- end }}"""\n')
+            # 이게 없으면 답변이 끝나도 멈추지 않는다.
             f.write('PARAMETER stop "<|endoftext|>"\n')
         f.write('PARAMETER temperature 0.7\nPARAMETER top_k 50\n')
         f.write('PARAMETER repeat_penalty 1.2\n')
