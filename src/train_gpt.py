@@ -254,6 +254,11 @@ def main():
                    help='출력층에 bias 사용 (기본 False — GGUF 무손실 변환을 위해)')
     # 훈련
     p.add_argument('--batch-size', type=int, default=48)
+    p.add_argument('--grad-accum', type=int, default=1,
+                   help='이 횟수만큼 순전파/역전파를 모아 옵티마이저를 한 번 밟는다. '
+                        '실효 배치 = batch_size x block_size x grad_accum. '
+                        'MPS 메모리가 배치를 제한할 때 쓴다 — 총 연산량과 시간은 그대로이고 '
+                        '기울기 노이즈만 줄어든다 (run22: 6x1024x2 = 12,288으로 run14와 동일)')
     p.add_argument('--epochs', type=float, default=4.0,
                    help='max_iters를 여기서 계산 (4 초과는 과적합 — study_note/16)')
     p.add_argument('--max-iters', type=int, default=None, help='주면 --epochs 무시')
@@ -292,7 +297,7 @@ def main():
         tok_meta = {'kind': 'bpe', 'merges': tok.merges, 'vocab': tok.vocab}
 
     vocab_size = len(tok.vocab)
-    tps = a.batch_size * a.block_size                     # 스텝당 토큰
+    tps = a.batch_size * a.block_size * a.grad_accum      # 옵티마이저 스텝당 토큰
     if a.max_iters is None:
         raw = a.epochs * len(train_data) / tps
         # eval_interval 배수로 올림 — run 02의 "마지막 100스텝 미평가" 버그 방지
@@ -444,14 +449,20 @@ def main():
         if it >= a.max_iters:
             break
 
-        xb, yb = get_batch('train')
-        _, loss = model(xb, yb)
+        # 기울기 누적 — 미니배치 grad_accum개를 모아 한 번 밟는다.
+        # loss를 1/grad_accum로 나누는 이유: backward()는 기울기를 **더한다**.
+        # 나누지 않으면 실효 배치가 커진 게 아니라 학습률이 grad_accum배가 된 셈이 된다.
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        tot = 0.0
+        for _ in range(a.grad_accum):
+            xb, yb = get_batch('train')
+            _, loss = model(xb, yb)
+            (loss / a.grad_accum).backward()
+            tot += loss.item() / a.grad_accum
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
 
-        ema = loss.item() if ema is None else 0.98 * ema + 0.02 * loss.item()
+        ema = tot if ema is None else 0.98 * ema + 0.02 * tot
         bar.update(it + 1, loss="{:.3f}".format(ema),
                    lr="{:.1e}".format(lr),
                    ep="{:.2f}".format((it + 1) * tps / len(train_data)))
