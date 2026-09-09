@@ -109,9 +109,9 @@ def generate(prompt, n=250, temp=0.7, top_k=50, rep=1.2):
             for t in set(idx[0].tolist()):
                 lg[0, t] = lg[0, t] * rep if lg[0, t] < 0 else lg[0, t] / rep
         lg = lg / max(1e-6, temp)
-        unk = STATE.get('unk_id')
-        if unk is not None:
-            lg[0, unk] = -float('inf')          # <unk>는 뽑지 않는다 (notes/17)
+        unk = STATE.get('unk_ids')
+        if unk:
+            lg[0, unk] = -float('inf')          # <unk>를 품은 토큰 전부 (notes/17)
         if top_k:
             v, _ = torch.topk(lg, min(top_k, lg.size(-1)))
             lg[lg < v[:, [-1]]] = -float('inf')
@@ -200,9 +200,9 @@ def main():
     cfg = ck['cfg']
     P = sum(q.numel() for q in model.parameters())
     name = a.name or os.path.basename(os.path.dirname(a.ckpt))
-    unk_id = tok.vocab.index('<unk>') if '<unk>' in tok.vocab else None
+    unk_ids = tok.unk_ids            # id 0만이 아니라 <unk>를 품은 토큰 전부
     STATE.update(model=model, tok=tok, dev=dev, special=sp, block=cfg['block_size'],
-                 unk_id=unk_id,
+                 unk_ids=unk_ids,
                  page=dict(name=name,
                            info="{:.2f}M · {}층 {}차원 · vocab {:,} · 문맥 {}토큰 · {}".format(
                                P / 1e6, cfg['n_layer'], cfg['n_embd'],

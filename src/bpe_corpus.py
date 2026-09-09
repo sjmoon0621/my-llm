@@ -51,25 +51,43 @@ SEED = 1337
 
 def group_of(d):
     """층화 추출용 그룹 키."""
+    if d.get('src'):                      # 나무위키 등 (run22~)
+        return d['src']
     if d.get('lang'):
         return "wiki-" + d['lang']
     return "book-" + str(d.get('kdc_name', '?'))
 
 
 def main():
-    global SRC, TOK_OUT, DST_DIR
+    global SRC, TOK_OUT, DST_DIR, MIN_CHAR_FREQ, SAMPLE_CHARS
+    global N_EMBD, NON_EMBD
 
     # 기본값은 기존 상수 그대로 — 인자 없이 부르면 corpus_v2를 그대로 재현한다.
     ap = argparse.ArgumentParser()
     ap.add_argument('--src', nargs='+', default=SRC)
     ap.add_argument('--tok-out', default=TOK_OUT)
     ap.add_argument('--out', default=DST_DIR)
+    ap.add_argument('--min-char-freq', type=int, default=MIN_CHAR_FREQ,
+                    help='이 횟수 미만 등장하는 문자는 <unk>. ⚠️ 전체 코퍼스가 아니라 '
+                         '--sample-chars 표본에 적용된다. 전체 기준 문턱 T를 원하면 '
+                         'T x (표본/전체)를 줄 것 — 764M자 코퍼스에 50M 표본이면 6이 '
+                         '전체 92에 해당한다 (notes/17)')
+    ap.add_argument('--sample-chars', type=int, default=SAMPLE_CHARS,
+                    help='BPE 훈련에 쓸 표본 크기')
+    ap.add_argument('--n-embd', type=int, default=N_EMBD,
+                    help='vocab 곡선용 — 목표 모델의 차원')
+    ap.add_argument('--non-embd', type=int, default=NON_EMBD,
+                    help='vocab 곡선용 — 목표 모델의 비임베딩 파라미터 수. '
+                         '곡선이 연산 6ND를 최소화하는 vocab을 고르므로 '
+                         '**목표 구조를 넣어야** 맞는 답이 나온다')
     ap.add_argument('--no-digit-merge', action='store_true',
                     help='숫자가 든 쌍을 병합하지 않는다. 산술 데이터를 섞을 때 필수 — '
                          '끄면 123이 [12,3]이 되어 자릿수가 대응되지 않는다 '
                          '(src/make_arith.py 주석 참조)')
     a = ap.parse_args()
     SRC, TOK_OUT, DST_DIR = a.src, a.tok_out, a.out
+    MIN_CHAR_FREQ, SAMPLE_CHARS = a.min_char_freq, a.sample_chars
+    N_EMBD, NON_EMBD = a.n_embd, a.non_embd
 
     print("문서 로딩...", flush=True)
     docs = []
@@ -146,19 +164,33 @@ def main():
     for g, ids in by_g.items():
         val_idx.update(ids[::VAL_EVERY])
 
-    tr, va = [], []
+    # ⚠️ 파이썬 리스트로 모으면 안 된다. 토큰 하나가 int 객체(28B)+포인터(8B)라
+    #    400M 토큰이면 14GB다(16GB 머신에서 죽는다). 문서마다 uint16 배열로
+    #    바꿔 담고 마지막에 이어붙이면 806MB로 끝난다.
+    #    인코딩한 문서의 본문은 즉시 버려 원문 1.5GB도 회수한다.
+    assert len(tok.vocab) < 65536, "uint16 초과"
+    tr_parts, va_parts = [], []
+    n_tr = n_va = 0
     t0 = time.time()
     for i, d in enumerate(docs):
-        ids = tok.encode(d["text"]) + [tok.eot_id]
-        (va if i in val_idx else tr).extend(ids)
+        ids = np.fromiter(tok.encode(d["text"]), dtype=np.uint16)
+        ids = np.append(ids, np.uint16(tok.eot_id))
+        if i in val_idx:
+            va_parts.append(ids); n_va += len(ids)
+        else:
+            tr_parts.append(ids); n_tr += len(ids)
+        d["text"] = None
         if (i + 1) % 2000 == 0:
             print("  {:,}/{:,}편  train {:,}  {:.1f}분".format(
-                i + 1, len(docs), len(tr), (time.time() - t0) / 60), flush=True)
+                i + 1, len(docs), n_tr, (time.time() - t0) / 60), flush=True)
 
-    assert len(tok.vocab) < 65536, "uint16 초과"
     os.makedirs(DST_DIR, exist_ok=True)
-    np.save(os.path.join(DST_DIR, "tokens_train.npy"), np.array(tr, dtype=np.uint16))
-    np.save(os.path.join(DST_DIR, "tokens_val.npy"), np.array(va, dtype=np.uint16))
+    tr = np.concatenate(tr_parts) if tr_parts else np.zeros(0, np.uint16)
+    del tr_parts
+    np.save(os.path.join(DST_DIR, "tokens_train.npy"), tr)
+    va = np.concatenate(va_parts) if va_parts else np.zeros(0, np.uint16)
+    del va_parts
+    np.save(os.path.join(DST_DIR, "tokens_val.npy"), va)
     json.dump({"tokenizer": TOK_OUT, "vocab_size": len(tok.vocab),
                "chars_per_token": total_chars / (len(tr) + len(va)),
                "val_every": VAL_EVERY, "n_docs": len(docs),

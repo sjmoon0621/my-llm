@@ -79,20 +79,26 @@ def is_prose(text):
 
 
 HF = "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/"
-SHARDS = {"ko": "20231101.ko/train-00000-of-00003.parquet",
-          "en": "20231101.en/train-00000-of-00041.parquet"}
+# shard 총 개수. 예산이 부족하면 뒤 shard를 이어서 받는다(run22~).
+NSHARD = {"ko": 3, "en": 41}
+SHARD_FMT = "20231101.{lang}/train-{i:05d}-of-{n:05d}.parquet"
 CACHE = "data/raw/wiki"
 
 
-def fetch_shard(lang):
-    """parquet shard를 받는다 (이미 있으면 재사용)."""
+def fetch_shard(lang, i=0):
+    """parquet shard를 받는다 (이미 있으면 재사용).
+
+    i=0은 run08~14가 쓴 파일명({lang}.parquet)을 그대로 유지한다 —
+    이미 받아둔 캐시를 다시 받지 않기 위해서다.
+    """
     import requests
     os.makedirs(CACHE, exist_ok=True)
-    path = os.path.join(CACHE, "{}.parquet".format(lang))
+    name = "{}.parquet".format(lang) if i == 0 else "{}-{:05d}.parquet".format(lang, i)
+    path = os.path.join(CACHE, name)
     if os.path.exists(path) and os.path.getsize(path) > 1e8:
         print("    캐시 사용: {} ({:.0f} MB)".format(path, os.path.getsize(path) / 1e6))
         return path
-    url = HF + SHARDS[lang]
+    url = HF + SHARD_FMT.format(lang=lang, i=i, n=NSHARD[lang])
     print("    내려받는 중: {}".format(SHARDS[lang]), flush=True)
     t0 = time.time()
     with requests.get(url, stream=True, timeout=120) as r:
@@ -111,11 +117,21 @@ def fetch_shard(lang):
 
 
 def collect(lang, budget, min_chars, out, verbose_every=20_000_000):
-    import pyarrow.parquet as pq
-    path = fetch_shard(lang)
-    pf = pq.ParquetFile(path)
     got = n = skipped = 0
     t0 = time.time()
+    for si in range(NSHARD[lang]):
+        if got >= budget:
+            break
+        n_, got_, sk_ = _one_shard(lang, si, budget - got, min_chars, out, t0,
+                                   verbose_every, got, n)
+        n += n_; got += got_; skipped += sk_
+    return n, got, skipped
+
+
+def _one_shard(lang, si, budget, min_chars, out, t0, verbose_every, base_got, base_n):
+    import pyarrow.parquet as pq
+    pf = pq.ParquetFile(fetch_shard(lang, si))
+    got = n = skipped = 0
     for batch in pf.iter_batches(batch_size=2000, columns=["title", "text"]):
         titles = batch.column("title").to_pylist()
         texts = batch.column("text").to_pylist()
@@ -129,9 +145,10 @@ def collect(lang, budget, min_chars, out, verbose_every=20_000_000):
                                  ensure_ascii=False) + "\n")
             got += len(text)
             n += 1
-            if got // verbose_every != (got - len(text)) // verbose_every:
-                print("    {} {:>6.1f}M자 · {:,}편 · {:.1f}분".format(
-                    lang, got / 1e6, n, (time.time() - t0) / 60), flush=True)
+            tot = base_got + got
+            if tot // verbose_every != (tot - len(text)) // verbose_every:
+                print("    {} shard{} {:>6.1f}M자 · {:,}편 · {:.1f}분".format(
+                    lang, si, tot / 1e6, base_n + n, (time.time() - t0) / 60), flush=True)
         if got >= budget:
             break
     return n, got, skipped
@@ -143,11 +160,12 @@ def main():
     ap.add_argument("--en", type=int, default=70_000_000, help="영어 목표 글자수")
     ap.add_argument("--min-chars", type=int, default=1_500,
                     help="이보다 짧은 기사는 제외 (토막글)")
+    ap.add_argument("--out", default=DST, help="출력 jsonl (기존 파일을 덮지 않으려면 지정)")
     a = ap.parse_args()
 
-    os.makedirs(os.path.dirname(DST), exist_ok=True)
+    os.makedirs(os.path.dirname(a.out), exist_ok=True)
     report = []
-    with open(DST, "w", encoding="utf-8") as f:
+    with open(a.out, "w", encoding="utf-8") as f:
         for lang, budget in [("ko", a.ko), ("en", a.en)]:
             print("[{}] 목표 {:,}자 수집 시작...".format(lang, budget), flush=True)
             n, got, skipped = collect(lang, budget, a.min_chars, f)
@@ -164,7 +182,7 @@ def main():
     print("-" * 56)
     print("{:<8}{:>10,}{:>13,.1f}M".format(
         "합계", sum(r[1] for r in report), tot / 1e6))
-    print("\n-> {}  ({:.0f} MB)".format(DST, os.path.getsize(DST) / 1e6))
+    print("\n-> {}  ({:.0f} MB)".format(a.out, os.path.getsize(a.out) / 1e6))
 
 
 if __name__ == "__main__":

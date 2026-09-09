@@ -225,6 +225,23 @@ class BPE:
     def eot_id(self):
         return 1
 
+    @property
+    def unk_ids(self):
+        """<unk>를 품은 토큰 **전부**. id 0만이 아니다.
+
+        _encode_word가 미지 문자를 문자열 "<unk>"로 바꾼 뒤 병합을 그대로
+        적용하기 때문에, 연속된 미지 문자가 하나의 학습된 토큰이 된다:
+
+            '튬튬'     -> [1373]  = '<unk><unk>'
+            '國王面文'  -> [2819]  = '<unk><unk><unk><unk>'
+            '한자(漢字)' -> ... 2472 = '(<unk><unk>)'
+
+        bpe_v3(vocab 5,206) 기준 이런 토큰이 17개다. id 0만 세면 코퍼스의
+        unk 비율을 0.120%로 보게 되는데 실제는 0.320%다 — **2.7배 과소평가.**
+        생성에서 막을 때도 이 전부를 막아야 한다.
+        """
+        return [i for i, v in enumerate(self.vocab) if UNK in v]
+
     # ────────────────────────────────────────────── 저장 / 불러오기
     def save(self, path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
