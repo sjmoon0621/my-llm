@@ -236,6 +236,10 @@ def main():
     p.add_argument('--tokenizer', default='data/tokenizer/bpe_4096.json',
                    help="BPE json 경로, 또는 'none'이면 char-level")
     p.add_argument('--resume', action='store_true')
+    p.add_argument('--reset-best', action='store_true',
+                   help='재개할 때 best_val 기준을 새로 잡는다. eval 방식이 바뀌어 '
+                        '옛 best와 척도가 다를 때 쓴다 — 안 쓰면 best.pt가 영영 '
+                        '갱신되지 않을 수 있다')
     p.add_argument('--init', default=None,
                    help='다른 체크포인트의 가중치로 시작한다(이어서 사전학습). '
                         '--resume과 달리 optimizer/스텝은 새로 시작하고, '
@@ -268,7 +272,11 @@ def main():
     p.add_argument('--lr', type=float, default=3e-4)
     p.add_argument('--min-lr', type=float, default=3e-5)
     p.add_argument('--warmup', type=int, default=200)
-    p.add_argument('--patience', type=int, default=5)
+    p.add_argument('--patience', type=int, default=40,
+                   help='val이 이 횟수만큼 연속으로 개선되지 않으면 중단. '
+                        '사전학습은 토큰/파라미터 20 안팎에서 데이터를 한 번도 다 못 보므로 '
+                        '과적합이 사실상 불가능하다 — 조기종료는 미세조정용 도구다. '
+                        '작게 잡으면 노이즈에 오탐한다(run22가 9,500에서 걸렸다)')
     p.add_argument('--min-char-freq', type=int, default=5)
     p.add_argument('--progress', default='auto',
                    choices=['auto', 'bar', 'plain', 'off'])
@@ -309,9 +317,21 @@ def main():
     if torch.is_tensor(train_data):                    # 옛 경로와 형식을 맞춘다
         train_data, val_data = train_data.numpy(), val_data.numpy()
 
+    # val은 **매번 같은 구간**을 본다. 무작위로 뽑으면 모델이 나아져도 뽑기 운에
+    # 따라 값이 오르내려, 개선폭이 그 노이즈보다 작아지는 순간 조기종료가 오탐한다.
+    # (run22 실측: 연속 eval 간 변동폭 중앙값 0.042 — 후반 개선폭과 같은 크기다)
+    _val_rng = np.random.default_rng(1234)
+    _val_ix = [_val_rng.integers(0, len(val_data) - a.block_size - 1, size=a.batch_size)
+               for _ in range(a.eval_iters)]
+    _val_k = [0]
+
     def get_batch(split):
-        d = train_data if split == 'train' else val_data
-        ix = np.random.randint(len(d) - a.block_size - 1, size=a.batch_size)
+        if split == 'val':
+            d, ix = val_data, _val_ix[_val_k[0] % len(_val_ix)]
+            _val_k[0] += 1
+        else:
+            d = train_data
+            ix = np.random.randint(len(d) - a.block_size - 1, size=a.batch_size)
         x = np.stack([d[i:i + a.block_size] for i in ix]).astype(np.int64)
         y = np.stack([d[i + 1:i + a.block_size + 1] for i in ix]).astype(np.int64)
         return (torch.from_numpy(x).to(device), torch.from_numpy(y).to(device))
@@ -358,7 +378,12 @@ def main():
         model.load_state_dict(ck['model'])
         opt.load_state_dict(ck['optimizer'])
         start_iter, best = ck['iter'] + 1, ck['best_val']
-        print("재개: step {}부터 (best val {:.4f})\n".format(start_iter, best))
+        if a.reset_best:
+            print("재개: step {}부터 (best 기준 재설정 — 옛 값 {:.4f} 버림)\n".format(
+                start_iter, best))
+            best = 1e9
+        else:
+            print("재개: step {}부터 (best val {:.4f})\n".format(start_iter, best))
 
     print("[{}] 모델 {:.2f}M · {}층 {}차원 {}헤드 · 임베딩 {:.1f}% · 문맥 {}토큰({:.0f}자) · {}".format(
         a.arch, n_params / 1e6, a.n_layer, a.n_embd, a.n_head,
@@ -436,12 +461,14 @@ def main():
                             'val': best, 'iter': it}, '{}/best.pt'.format(OUT))
             else:
                 bad += 1
-                if bad >= a.patience:
-                    say("\n[early stop] val이 {}회 연속 개선 없음".format(a.patience))
-                    break
+            # ⚠️ 저장을 break보다 **먼저** 한다. 순서를 바꾸면 조기종료가 걸린
+            #    마지막 구간이 통째로 날아간다 (run22 실측: 9,500 -> 9,000).
             torch.save({**base, 'model': model.state_dict(),
                         'optimizer': opt.state_dict(), 'iter': it,
                         'best_val': best}, '{}/last.pt'.format(OUT))
+            if bad >= a.patience:
+                say("\n[early stop] val이 {}회 연속 개선 없음".format(a.patience))
+                break
             if it > 0 and it % a.snap_interval == 0:
                 torch.save({**base, 'model': model.state_dict(), 'iter': it,
                             'val': L['val']}, '{}/snap_{}.pt'.format(OUT, it))
