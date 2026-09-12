@@ -223,6 +223,9 @@ def main():
                    help='여러 개 주면 합친다 (예: 일반 SFT + 정체성)')
     p.add_argument('--block-size', type=int, default=512)
     p.add_argument('--batch-size', type=int, default=12)
+    p.add_argument('--grad-accum', type=int, default=1,
+                   help='미니배치를 이만큼 모아 옵티마이저를 한 번 밟는다. vocab 14,241부터는 '
+                        'block 1024에서 배치 12가 OOM이라 6 x 2로 맞춘다 (train_gpt.py와 동일)')
     p.add_argument('--epochs', type=float, default=3.0)
     p.add_argument('--lr', type=float, default=3e-5, help='사전학습의 1/10')
     p.add_argument('--min-lr', type=float, default=3e-6)
@@ -318,12 +321,12 @@ def main():
     if a.bucket:
         batcher = PoolBatcher(Xtr, Ytr, a.batch_size, tok.eot_id,
                               pool_batches=a.pool_batches)
-        steps_per_epoch = batcher.steps_per_epoch()
+        steps_per_epoch = batcher.steps_per_epoch() // a.grad_accum
         n_loss = sum(int((y != IGNORE).sum()) for y in Ytr)
         n_proc = batcher.padded_tokens()
         n_fixed = steps_per_epoch * a.batch_size * a.block_size
     else:
-        steps_per_epoch = max(1, len(Xtr) // a.batch_size)
+        steps_per_epoch = max(1, len(Xtr) // (a.batch_size * a.grad_accum))
         n_loss = int((Ytr != IGNORE).sum())
         n_proc = n_fixed = Xtr.size
     print("  train {:,}쌍 / val {:,}쌍".format(len(Xtr), len(Xva)))
@@ -338,11 +341,21 @@ def main():
     max_iters = int(math.ceil(max_iters / a.eval_interval) * a.eval_interval)
     print("  {:,} 스텝 ({:.1f} epoch)\n".format(max_iters, max_iters / steps_per_epoch))
 
+    # val은 매번 같은 표본을 본다 — 무작위로 뽑으면 조기종료가 노이즈에 오탐한다
+    # (train_gpt.py와 같은 수정. run22가 이걸로 9,500스텝에서 잘못 멈췄다)
+    _val_rng = np.random.default_rng(1234)
+    _val_ix = [_val_rng.integers(0, len(Xva), size=a.batch_size) for _ in range(a.eval_iters)]
+    _val_k = [0]
+
     def get_batch(split):
         if split == 'train' and batcher is not None:
             xb, yb = batcher.next()
             return xb.to(device), yb.to(device)
-        X, Y = (Xtr, Ytr) if split == 'train' else (Xva, Yva)
+        if split == 'val':
+            ix = _val_ix[_val_k[0] % len(_val_ix)]; _val_k[0] += 1
+            return (torch.from_numpy(Xva[ix].astype(np.int64)).to(device),
+                    torch.from_numpy(Yva[ix].astype(np.int64)).to(device))
+        X, Y = Xtr, Ytr
         ix = np.random.randint(len(X), size=a.batch_size)
         return (torch.from_numpy(X[ix].astype(np.int64)).to(device),
                 torch.from_numpy(Y[ix].astype(np.int64)).to(device))
@@ -441,13 +454,17 @@ def main():
 
         if it >= max_iters:
             break
-        xb, yb = get_batch('train')
-        loss = loss_on(xb, yb)
+        # 기울기 누적 — loss를 1/grad_accum로 나눠 더한다 (backward는 기울기를 누적하므로)
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        tot = 0.0
+        for _ in range(a.grad_accum):
+            xb, yb = get_batch('train')
+            loss = loss_on(xb, yb)
+            (loss / a.grad_accum).backward()
+            tot += loss.item() / a.grad_accum
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
-        ema = loss.item() if ema is None else 0.98 * ema + 0.02 * loss.item()
+        ema = tot if ema is None else 0.98 * ema + 0.02 * tot
         bar.update(it + 1, loss="{:.3f}".format(ema), lr="{:.1e}".format(lr),
                    ep="{:.2f}".format((it + 1) / steps_per_epoch))
 
