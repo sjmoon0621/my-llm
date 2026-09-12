@@ -321,10 +321,12 @@ def main():
     if a.bucket:
         batcher = PoolBatcher(Xtr, Ytr, a.batch_size, tok.eot_id,
                               pool_batches=a.pool_batches)
-        steps_per_epoch = batcher.steps_per_epoch() // a.grad_accum
+        n_micro = batcher.steps_per_epoch()                 # 미니배치 수
+        steps_per_epoch = n_micro // a.grad_accum           # 옵티마이저 스텝 수
         n_loss = sum(int((y != IGNORE).sum()) for y in Ytr)
         n_proc = batcher.padded_tokens()
-        n_fixed = steps_per_epoch * a.batch_size * a.block_size
+        # 절감률 기준선은 **미니배치** 수로 — 옵티마이저 스텝으로 나누면 절반으로 보인다
+        n_fixed = n_micro * a.batch_size * a.block_size
     else:
         steps_per_epoch = max(1, len(Xtr) // (a.batch_size * a.grad_accum))
         n_loss = int((Ytr != IGNORE).sum())
