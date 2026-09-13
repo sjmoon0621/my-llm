@@ -59,7 +59,7 @@ TARGET = 117 * 8
 SEED = 1337
 
 MAKER = "서울대학교 물리천문학부 문성진"
-NAME = "SJ-0.5.1si"
+NAME = "SJ-0.6.2simfr"      # ⚠️ SFT 새로 돌릴 때마다 갱신 (memory: identity-version-before-sft)
 
 # ── 질문 (유형별)
 Q_NAME = [
