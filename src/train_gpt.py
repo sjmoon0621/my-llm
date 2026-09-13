@@ -404,6 +404,8 @@ def main():
                 L[k] = model(*get_batch(split))[1].item()
             out[split] = L.mean().item()
         model.train()
+        if device == 'mps':
+            torch.mps.empty_cache()
         return out
 
     def sample(prompt, n=110, temp=0.8):
@@ -490,6 +492,12 @@ def main():
         opt.step()
 
         ema = tot if ema is None else 0.98 * ema + 0.02 * tot
+        # MPS 캐싱 할당자는 텐서 모양이 바뀔 때마다 블록을 새로 잡고 옛것을 잘 재활용
+        # 못 한다. 길이 버킷팅처럼 모양이 계속 바뀌면 캐시가 물리 메모리를 넘어
+        # 스왑에 빠진다 (run24 실측: 22M 모델이 GPU 17GB, 2.7 -> 77 s/step).
+        # 50스텝마다 비운다. 재할당 비용은 스텝당 수 ms — 스왑보다 천 배 싸다.
+        if device == 'mps' and (it + 1) % 50 == 0:
+            torch.mps.empty_cache()
         bar.update(it + 1, loss="{:.3f}".format(ema),
                    lr="{:.1e}".format(lr),
                    ep="{:.2f}".format((it + 1) * tps / len(train_data)))

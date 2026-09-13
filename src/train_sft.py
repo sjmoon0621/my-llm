@@ -392,7 +392,10 @@ def main():
             for k in range(a.eval_iters):
                 L[k] = loss_on(*get_batch(s)).item()
             out[s] = L.mean().item()
-        model.train(); return out
+        model.train()
+        if device == 'mps':
+            torch.mps.empty_cache()             # eval 배치(고정 1024)와 생성(가변 길이) 잔여물
+        return out
 
     @torch.no_grad()
     def answer(q, n=150, temp=0.7):
@@ -467,6 +470,12 @@ def main():
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         ema = tot if ema is None else 0.98 * ema + 0.02 * tot
+        # MPS 캐싱 할당자는 텐서 모양이 바뀔 때마다 블록을 새로 잡고 옛것을 잘 재활용
+        # 못 한다. 길이 버킷팅처럼 모양이 계속 바뀌면 캐시가 물리 메모리를 넘어
+        # 스왑에 빠진다 (run24 실측: 22M 모델이 GPU 17GB, 2.7 -> 77 s/step).
+        # 50스텝마다 비운다. 재할당 비용은 스텝당 수 ms — 스왑보다 천 배 싸다.
+        if device == 'mps' and (it + 1) % 50 == 0:
+            torch.mps.empty_cache()
         bar.update(it + 1, loss="{:.3f}".format(ema), lr="{:.1e}".format(lr),
                    ep="{:.2f}".format((it + 1) / steps_per_epoch))
 
