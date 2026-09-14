@@ -59,11 +59,11 @@ FACTS = [
 ]
 
 
-def ask(host, model, prompt, npred=60):
+def ask(host, model, prompt, npred=60, rep=1.0):
     body = json.dumps({"model": model, "stream": False,
                        "messages": [{"role": "user", "content": prompt}],
                        "options": {"num_predict": npred, "temperature": 0.0,
-                                   "repeat_penalty": 1.0}}).encode()
+                                   "repeat_penalty": rep}}).encode()
     rq = urllib.request.Request(host + "/api/chat", body,
                                 {"Content-Type": "application/json"})
     with urllib.request.urlopen(rq, timeout=180) as r:
@@ -96,6 +96,8 @@ def main():
     ap.add_argument('--filler-chars', type=int, default=800,
                     help='2단계 배경 지문 글자수 (800자 ≈ 400토큰)')
     ap.add_argument('--show', type=int, default=4)
+    ap.add_argument('--rep', type=float, default=1.0,
+                    help='repeat_penalty. 배포 Modelfile은 1.2 — 정답 찾은 뒤 루프에 빠지는 실패를 걷어낸다')
     a = ap.parse_args()
     rng = random.Random(7)
 
@@ -103,9 +105,9 @@ def main():
         A = B = C = 0; ex = []
         for i, (fact, q, keys) in enumerate(FACTS):
             other = FACTS[(i + 7) % len(FACTS)][0]
-            ra = ask(a.host, a.model, q)
-            rb = ask(a.host, a.model, make_prompt(fact, q))
-            rc = ask(a.host, a.model, make_prompt(other, q))
+            ra = ask(a.host, a.model, q, rep=a.rep)
+            rb = ask(a.host, a.model, make_prompt(fact, q), rep=a.rep)
+            rc = ask(a.host, a.model, make_prompt(other, q), rep=a.rep)
             A += hit(ra, keys); B += hit(rb, keys); C += hit(rc, keys)
             if len(ex) < a.show:
                 ex.append((q, keys[0], ra, rb))

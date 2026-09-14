@@ -106,7 +106,11 @@ def generate(prompt, n=250, temp=0.7, top_k=50, rep=1.2):
         lg = logits[:, -1, :]
         if rep != 1.0:
             # CTRL 방식: 음수 logit은 나누면 오히려 올라가므로 부호로 갈라 처리
-            for t in set(idx[0].tolist()):
+            # ⚠️ **생성한 토큰만** 깎는다. 프롬프트까지 깎으면 지문에 있는 답을
+            #    못 베껴 와서 RAG가 죽는다 (run24 실측: 페널티 1.2에서 "벨모라"를
+            #    못 쓰고 "카렌시아"로 비틂). Ollama의 repeat_penalty는 프롬프트도
+            #    깎으므로 RAG 용도에서는 1.0으로 둬야 한다.
+            for t in set(idx[0, start:].tolist()):
                 lg[0, t] = lg[0, t] * rep if lg[0, t] < 0 else lg[0, t] / rep
         lg = lg / max(1e-6, temp)
         unk = STATE.get('unk_ids')
