@@ -28,6 +28,8 @@ import sys
 import time
 
 import numpy as np
+
+SEED_TRAV = 20260915          # 셔플 순회용 — epoch 번호를 더해 epoch마다 다른 순서
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
@@ -325,13 +327,35 @@ def main():
                for _ in range(a.eval_iters)]
     _val_k = [0]
 
+    # ── 훈련 배치: 셔플 순회 (복원 추출이 아니다)
+    # 무작위 복원 추출(np.random.randint)은 1 epoch를 돌아도 코퍼스의 e^-1 = 37%를
+    # 한 번도 안 본다. run22(1.22 epoch)는 29.5%를 못 봤다. 창을 겹치지 않게 잘라
+    # 순서를 섞어 순회하면 매 epoch 전부를 정확히 한 번씩 본다.
+    # epoch마다 시작 오프셋을 무작위로 밀어 창 경계가 고정되지 않게 한다.
+    # (epoch 번호, 창 포인터)를 last.pt에 저장해 --resume 시 이어간다.
+    _n_win = (len(train_data) - 1) // a.block_size - 1
+    _trav = {'epoch': 0, 'ptr': 0, 'order': None, 'off': 0}
+
+    def _new_epoch(ep):
+        rng = np.random.default_rng(SEED_TRAV + ep)
+        _trav['epoch'], _trav['ptr'] = ep, 0
+        _trav['off'] = int(rng.integers(0, a.block_size))
+        _trav['order'] = rng.permutation(_n_win)
+
     def get_batch(split):
         if split == 'val':
             d, ix = val_data, _val_ix[_val_k[0] % len(_val_ix)]
             _val_k[0] += 1
-        else:
+        elif split == 'train-eval':                        # 측정용 — 순회를 소비하지 않는다
             d = train_data
             ix = np.random.randint(len(d) - a.block_size - 1, size=a.batch_size)
+        else:
+            d = train_data
+            if _trav['order'] is None or _trav['ptr'] + a.batch_size > _n_win:
+                _new_epoch(_trav['epoch'] + (0 if _trav['order'] is None else 1))
+            w = _trav['order'][_trav['ptr']:_trav['ptr'] + a.batch_size]
+            _trav['ptr'] += a.batch_size
+            ix = w * a.block_size + _trav['off']
         x = np.stack([d[i:i + a.block_size] for i in ix]).astype(np.int64)
         y = np.stack([d[i + 1:i + a.block_size + 1] for i in ix]).astype(np.int64)
         return (torch.from_numpy(x).to(device), torch.from_numpy(y).to(device))
@@ -349,8 +373,11 @@ def main():
     n_params = sum(q.numel() for q in model.parameters())
     n_emb = vocab_size * a.n_embd
 
-    decay = [q for q in model.parameters() if q.dim() >= 2]
-    nodecay = [q for q in model.parameters() if q.dim() < 2]
+    # Decision.md: 임베딩·LayerNorm은 weight decay 제외. 지금까지는 dim()>=2 조건이
+    # 임베딩(vocab x C)을 decay 그룹에 넣고 있었다 — 문서와 코드 불일치.
+    # (nanoGPT는 임베딩도 decay한다. 어느 쪽이 나은지는 실측이 없고, 문서를 따른다.)
+    decay = [q for n, q in model.named_parameters() if q.dim() >= 2 and 'tok_emb' not in n]
+    nodecay = [q for n, q in model.named_parameters() if q.dim() < 2 or 'tok_emb' in n]
     opt = torch.optim.AdamW([{'params': decay, 'weight_decay': 0.1},
                              {'params': nodecay, 'weight_decay': 0.0}],
                             lr=a.lr, betas=(0.9, 0.95))
@@ -378,6 +405,10 @@ def main():
         model.load_state_dict(ck['model'])
         opt.load_state_dict(ck['optimizer'])
         start_iter, best = ck['iter'] + 1, ck['best_val']
+        if ck.get('trav'):                              # 셔플 순회 위치 복원
+            _new_epoch(ck['trav']['epoch']); _trav['ptr'] = ck['trav']['ptr']
+            print("  순회 복원: epoch {} · 창 {:,}/{:,}".format(
+                _trav['epoch'], _trav['ptr'], _n_win))
         if a.reset_best:
             print("재개: step {}부터 (best 기준 재설정 — 옛 값 {:.4f} 버림)\n".format(
                 start_iter, best))
@@ -401,7 +432,7 @@ def main():
         for split in ['train', 'val']:
             L = torch.zeros(a.eval_iters)
             for k in range(a.eval_iters):
-                L[k] = model(*get_batch(split))[1].item()
+                L[k] = model(*get_batch('train-eval' if split == 'train' else split))[1].item()
             out[split] = L.mean().item()
         model.train()
         if device == 'mps':
@@ -467,7 +498,9 @@ def main():
             #    마지막 구간이 통째로 날아간다 (run22 실측: 9,500 -> 9,000).
             torch.save({**base, 'model': model.state_dict(),
                         'optimizer': opt.state_dict(), 'iter': it,
-                        'best_val': best}, '{}/last.pt'.format(OUT))
+                        'best_val': best,
+                        'trav': {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}},
+                       '{}/last.pt'.format(OUT))
             if bad >= a.patience:
                 say("\n[early stop] val이 {}회 연속 개선 없음".format(a.patience))
                 break
@@ -482,15 +515,16 @@ def main():
         # loss를 1/grad_accum로 나누는 이유: backward()는 기울기를 **더한다**.
         # 나누지 않으면 실효 배치가 커진 게 아니라 학습률이 grad_accum배가 된 셈이 된다.
         opt.zero_grad(set_to_none=True)
-        tot = 0.0
+        tot = torch.zeros((), device=device)        # 장치에서 누적 — 동기화는 스텝 끝에 한 번
         for _ in range(a.grad_accum):
             xb, yb = get_batch('train')
             _, loss = model(xb, yb)
             (loss / a.grad_accum).backward()
-            tot += loss.item() / a.grad_accum
+            tot += loss.detach() / a.grad_accum
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
 
+        tot = tot.item()
         ema = tot if ema is None else 0.98 * ema + 0.02 * tot
         # MPS 캐싱 할당자는 텐서 모양이 바뀔 때마다 블록을 새로 잡고 옛것을 잘 재활용
         # 못 한다. 길이 버킷팅처럼 모양이 계속 바뀌면 캐시가 물리 메모리를 넘어

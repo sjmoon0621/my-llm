@@ -367,8 +367,8 @@ def main():
         return F.cross_entropy(logits.view(-1, logits.size(-1)),
                                yb.view(-1), ignore_index=IGNORE)
 
-    decay = [q for q in model.parameters() if q.dim() >= 2]
-    nodecay = [q for q in model.parameters() if q.dim() < 2]
+    decay = [q for n, q in model.named_parameters() if q.dim() >= 2 and 'tok_emb' not in n]
+    nodecay = [q for n, q in model.named_parameters() if q.dim() < 2 or 'tok_emb' in n]   # Decision.md
     opt = torch.optim.AdamW([{'params': decay, 'weight_decay': 0.1},
                              {'params': nodecay, 'weight_decay': 0.0}],
                             lr=a.lr, betas=(0.9, 0.95))
@@ -461,14 +461,15 @@ def main():
             break
         # 기울기 누적 — loss를 1/grad_accum로 나눠 더한다 (backward는 기울기를 누적하므로)
         opt.zero_grad(set_to_none=True)
-        tot = 0.0
+        tot = torch.zeros((), device=device)
         for _ in range(a.grad_accum):
             xb, yb = get_batch('train')
             loss = loss_on(xb, yb)
             (loss / a.grad_accum).backward()
-            tot += loss.item() / a.grad_accum
+            tot += loss.detach() / a.grad_accum
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
+        tot = tot.item()
         ema = tot if ema is None else 0.98 * ema + 0.02 * tot
         # MPS 캐싱 할당자는 텐서 모양이 바뀔 때마다 블록을 새로 잡고 옛것을 잘 재활용
         # 못 한다. 길이 버킷팅처럼 모양이 계속 바뀌면 캐시가 물리 메모리를 넘어
