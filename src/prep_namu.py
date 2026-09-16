@@ -55,8 +55,12 @@ LIST_LINE = re.compile(r"^\s*([-*·•]|\d+[.)]|[가-힣][.)])\s")
 LEFTOVER = re.compile(r"(\[\[|\]\]|\|\||~~|\{\{|\}\})")
 
 
+CTRL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\ufeff]')
+
+
 def clean(text):
     text = unicodedata.normalize("NFC", text)
+    text = CTRL.sub('', text)                    # 감사: 제어 문자가 있는 유일한 소스였다 (300편에 73개)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = LEFTOVER.sub("", text)
     lines = [MULTI_SP.sub(" ", l.rstrip()) for l in text.split("\n")]

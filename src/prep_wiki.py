@@ -54,14 +54,34 @@ MULTI_SP = re.compile(r"[ \t]{2,}")
 LIST_LINE = re.compile(r"^\s*[-*•·]|^\s*\d+\s*[.)]\s")
 
 
-def clean(text, lang):
+# 줄이 문장으로 끝나는가 — 제목·표 셀·목록 항목은 안 끝난다
+ENDS_KO = re.compile(r'(다|요|죠|네|까|지|음|함|임|[.?!]|["\'\u201d\u2019)\]])\s*$')
+ENDS_EN = re.compile(r'[.?!"\')\]]\s*$')
+
+
+def clean(text, lang, line_filter=True):
+    """꼬리 절 제거 + 정규화 + (v5~) 줄 단위 정제.
+
+    감사(2026-09-16)에서 위키 ko가 짧은 줄 35%·문장 종결 62%였다. 절 제목(`역사`,
+    `개요`)과 표·인포박스 잔재다. 문서 단위로 거르면 67%가 날아가므로 **줄 단위**로
+    제목·목록 줄만 뺀다. 실측: 글자 97% 유지, 짧은 줄 6.5%, 문장 종결 90%.
+    """
     tail = TAIL_KO if lang == 'ko' else TAIL_EN
     m = tail.search(text)
     if m:
         text = text[:m.start()]
     text = unicodedata.normalize("NFC", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = [MULTI_SP.sub(" ", l.rstrip()) for l in text.split("\n")]
+    ends, short = (ENDS_KO, 20) if lang == 'ko' else (ENDS_EN, 25)
+    lines = []
+    for l in text.split("\n"):
+        l = MULTI_SP.sub(" ", l.strip())
+        if line_filter and l:
+            if LIST_LINE.match(l):
+                continue
+            if len(l) < short and not ends.search(l):
+                continue
+        lines.append(l)
     text = MULTI_NL.sub("\n\n", "\n".join(lines)).strip()
     return text
 
