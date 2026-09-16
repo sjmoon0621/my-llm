@@ -80,6 +80,9 @@ def main():
                     help='vocab 곡선용 — 목표 모델의 비임베딩 파라미터 수. '
                          '곡선이 연산 6ND를 최소화하는 vocab을 고르므로 '
                          '**목표 구조를 넣어야** 맞는 답이 나온다')
+    ap.add_argument('--byte-fallback', action='store_true',
+                    help='기본 문자에 없는 글자를 UTF-8 바이트 토큰(256개)으로 쪼갠다. '
+                         '<unk>가 사라진다. v5~. 바이트 토큰은 병합에 참여하지 않는다')
     ap.add_argument('--no-digit-merge', action='store_true',
                     help='숫자가 든 쌍을 병합하지 않는다. 산술 데이터를 섞을 때 필수 — '
                          '끄면 123이 [12,3]이 되어 자릿수가 대응되지 않는다 '
@@ -120,9 +123,9 @@ def main():
 
     t0 = time.time()
     tok = BPE.train(sample_text, MAX_VOCAB, MIN_CHAR_FREQ,
-                    no_digit_merge=a.no_digit_merge)
+                    no_digit_merge=a.no_digit_merge, byte_fallback=a.byte_fallback)
     print("\nBPE 훈련 {:.1f}분 · vocab {:,}".format((time.time() - t0) / 60, len(tok.vocab)))
-    n_base = len(tok.vocab) - len(tok.merges) - 2
+    n_base = len(tok.vocab) - len(tok.merges) - 2       # 폴백이면 바이트 256을 포함한 값
     print("기본 문자 {:,} + 병합 {:,} + 특수 2\n".format(n_base, len(tok.merges)))
 
     # ── 2. vocab 곡선 (훈련에 안 쓴 문서로 측정)
@@ -197,7 +200,8 @@ def main():
                "n_val_docs": len(val_idx), "sources": SRC,
                "n_train_tokens": len(tr), "n_val_tokens": len(va),
                "min_char_freq": MIN_CHAR_FREQ,
-               "no_digit_merge": a.no_digit_merge},
+               "no_digit_merge": a.no_digit_merge,
+               "byte_fallback": a.byte_fallback},
               open(os.path.join(DST_DIR, "split.json"), "w"),
               ensure_ascii=False, indent=2)
 

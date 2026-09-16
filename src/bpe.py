@@ -43,6 +43,10 @@ import time
 
 UNK = "<unk>"
 EOT = "<|endoftext|>"
+# 바이트 폴백 토큰 <0x00>~<0xFF>. 기본 문자에 없는 글자를 UTF-8 바이트로 쪼개 담는다.
+# 이 256개가 vocab에 있으면 <unk>는 더 이상 생기지 않는다 (v5~). v3·v4에는 없다.
+BYTE_TOK = ["<0x{:02X}>".format(b) for b in range(256)]
+BYTE_SET = set(BYTE_TOK)
 
 # 어절 분리 — 앞의 공백을 단어에 붙인다 (GPT-2 방식)
 #   "말했다"(문장 첫머리)와 " 말했다"(문장 중간)를 다른 토큰으로 구분
@@ -68,11 +72,13 @@ class BPE:
         self.stoi = {t: i for i, t in enumerate(self.vocab)}
         self.rank = {tuple(p): i for i, p in enumerate(self.merges)}
         self._cache = {}
+        self.byte_fallback = BYTE_TOK[0] in self.stoi      # v5~
+        self._byte_val = {t: b for b, t in enumerate(BYTE_TOK)}
 
     # ────────────────────────────────────────────── 훈련
     @classmethod
     def train(cls, text, vocab_size, min_char_freq=5, verbose=True,
-              no_digit_merge=False):
+              no_digit_merge=False, byte_fallback=False):
         """no_digit_merge=True면 숫자가 든 쌍을 절대 병합하지 않는다.
 
         왜 필요한가 — bpe_v2(기본값 False)의 실측:
@@ -103,10 +109,17 @@ class BPE:
             print("  기본 문자 {:,}종 (빈도<{} 인 {}종 제외)".format(
                 len(base), min_char_freq, len(char_freq) - len(base)))
 
-        # 어절 -> 글자 튜플
+        # 어절 -> 글자 튜플. 희귀 문자는 <unk> 또는 (폴백이면) UTF-8 바이트 토큰으로.
+        # 바이트 토큰은 병합에 참여하지 않는다 — 안전망이지 어휘가 아니다 (SentencePiece와 같다).
+        def expand(c):
+            if c in keep:
+                return (c,)
+            if byte_fallback:
+                return tuple(BYTE_TOK[b] for b in c.encode('utf-8'))
+            return (UNK,)
         words, freqs = [], []
         for w, f in word_freq.items():
-            words.append(tuple(c if c in keep else UNK for c in w))
+            words.append(tuple(t for c in w for t in expand(c)))
             freqs.append(f)
 
         # 쌍 빈도 + 역인덱스(쌍 -> 그 쌍을 가진 어절 번호)
@@ -121,12 +134,16 @@ class BPE:
         heap = [(-c, p) for p, c in pair_cnt.items()]
         heapq.heapify(heap)
 
-        n_merges = vocab_size - len(base) - 2       # <unk>, <|endoftext|>
+        n_extra = 256 if byte_fallback else 0
+        n_merges = vocab_size - len(base) - n_extra - 2       # <unk>, <|endoftext|>
         if n_merges <= 0:
             sys.exit("vocab_size가 너무 작다. 기본 문자만 {}종.".format(len(base)))
 
         def digit_pair(p):
             return any(ch.isdigit() for ch in p[0] + p[1])
+
+        def byte_pair(p):
+            return p[0] in BYTE_SET or p[1] in BYTE_SET
 
         merges = []
         n_skip = 0
@@ -138,6 +155,8 @@ class BPE:
                     if no_digit_merge and digit_pair(p):
                         n_skip += 1                 # 버린다. 다시 올라와도 또 버린다.
                         continue
+                    if byte_fallback and byte_pair(p):
+                        continue                    # 바이트 토큰은 병합 안 함
                     best, cnt = p, -negc
                     break
             if best is None or cnt < 2:
@@ -188,14 +207,22 @@ class BPE:
                 print("  병합 {:>5}: {!r} + {!r} -> {!r}  ({:,}회)".format(
                     step + 1, best[0], best[1], new_sym, cnt))
 
-        vocab = [UNK, EOT] + base + [a + b for a, b in merges]
+        vocab = [UNK, EOT] + base + (BYTE_TOK if byte_fallback else []) + [a + b for a, b in merges]
         return cls(merges, vocab)
 
     # ────────────────────────────────────────────── 인코딩
     def _encode_word(self, word):
         if word in self._cache:
             return self._cache[word]
-        syms = [c if c in self.stoi else UNK for c in word]
+        if self.byte_fallback:
+            syms = []
+            for c in word:
+                if c in self.stoi:
+                    syms.append(c)
+                else:
+                    syms.extend(BYTE_TOK[b] for b in c.encode('utf-8'))
+        else:
+            syms = [c if c in self.stoi else UNK for c in word]
         while len(syms) >= 2:
             # 병합 순서가 가장 이른(rank가 작은) 쌍부터 적용해야
             # 훈련 때와 같은 결과가 나온다
@@ -218,8 +245,23 @@ class BPE:
         return out
 
     def decode(self, ids):
-        return "".join(self.vocab[i] if 0 <= i < len(self.vocab) else UNK
-                       for i in ids)
+        if not self.byte_fallback:
+            return "".join(self.vocab[i] if 0 <= i < len(self.vocab) else UNK
+                           for i in ids)
+        # 연속된 바이트 토큰을 모아 UTF-8로 되돌린다. 조각이 잘리면 U+FFFD.
+        out, buf = [], []
+        for i in ids:
+            v = self.vocab[i] if 0 <= i < len(self.vocab) else UNK
+            b = self._byte_val.get(v)
+            if b is not None:
+                buf.append(b)
+            else:
+                if buf:
+                    out.append(bytes(buf).decode('utf-8', errors='replace')); buf = []
+                out.append(v)
+        if buf:
+            out.append(bytes(buf).decode('utf-8', errors='replace'))
+        return "".join(out)
 
     @property
     def eot_id(self):
