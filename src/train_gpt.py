@@ -254,6 +254,9 @@ def main():
     p.add_argument('--save-minutes', type=float, default=0,
                    help='이 분마다 last.pt 저장 (eval 주기와 별개). Colab처럼 세션이 죽는 '
                         '환경용. 0이면 eval 때만')
+    p.add_argument('--compile', action='store_true',
+                   help='torch.compile로 훈련 스텝만 컴파일. eval·생성은 원본(동적 모양이라 '
+                        '컴파일하면 토큰마다 재컴파일). 첫 스텝에 1~2분 컴파일. CUDA 전용')
     p.add_argument('--resume', action='store_true')
     p.add_argument('--reset-best', action='store_true',
                    help='재개할 때 best_val 기준을 새로 잡는다. eval 방식이 바뀌어 '
@@ -401,6 +404,10 @@ def main():
     Model = GPTv2 if a.arch == 'v2' else GPT
     model = Model(cfg, a.dropout).to(device)
     n_params = sum(q.numel() for q in model.parameters())
+    # 훈련 스텝 전용 컴파일 래퍼. 파라미터는 model과 공유하므로 저장·eval은 model을 그대로 쓴다.
+    train_model = torch.compile(model) if (a.compile and device == 'cuda') else model
+    if a.compile and device != 'cuda':
+        print("--compile은 CUDA에서만 켠다 (MPS 무시)")
     n_emb = vocab_size * a.n_embd
 
     # Decision.md: 임베딩·LayerNorm은 weight decay 제외. 지금까지는 dim()>=2 조건이
@@ -558,7 +565,7 @@ def main():
         for _ in range(a.grad_accum):
             xb, yb = get_batch('train')
             with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=use_amp):
-                _, loss = model(xb, yb)
+                _, loss = train_model(xb, yb)
             if use_amp:
                 scaler.scale(loss / a.grad_accum).backward()
             else:
