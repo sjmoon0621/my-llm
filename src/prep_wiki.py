@@ -119,7 +119,7 @@ def fetch_shard(lang, i=0):
         print("    캐시 사용: {} ({:.0f} MB)".format(path, os.path.getsize(path) / 1e6))
         return path
     url = HF + SHARD_FMT.format(lang=lang, i=i, n=NSHARD[lang])
-    print("    내려받는 중: {}".format(SHARDS[lang]), flush=True)
+    print("    내려받는 중: {}".format(SHARD_FMT.format(lang=lang, i=i, n=NSHARD[lang])), flush=True)
     t0 = time.time()
     with requests.get(url, stream=True, timeout=120) as r:
         r.raise_for_status()

@@ -214,7 +214,7 @@ def load_npy(dirpath):
     M1 통합메모리에서는 이 차이가 크다.
     """
     meta = json.load(open(os.path.join(dirpath, 'split.json'), encoding='utf-8'))
-    tr = np.load(os.path.join(dirpath, 'tokens_train.npy'))
+    tr = np.load(os.path.join(dirpath, 'tokens_train.npy'), mmap_mode='r')   # 4GB급도 RAM 안 먹음
     va = np.load(os.path.join(dirpath, 'tokens_val.npy'))
     tok = BPE.load(meta['tokenizer'])
     load_npy.meta = meta                    # manifest에 실제 값을 쓰기 위해

@@ -92,20 +92,29 @@ def main():
     MIN_CHAR_FREQ, SAMPLE_CHARS = a.min_char_freq, a.sample_chars
     N_EMBD, NON_EMBD = a.n_embd, a.non_embd
 
+    # --src 는 "경로" 또는 "경로:반복수". 반복수 k면 train 스트림에 k번 쓴다 (val은 1번).
+    # 고품질 소스를 2~3회, 잡음 소스를 1회 보게 하는 출처별 epoch 가중 (notes/22 §5).
+    # 셔플 순회(train_gpt.py)가 창 단위로 섞고 epoch마다 오프셋을 밀어 반복이 분산된다.
     print("문서 로딩...", flush=True)
     docs = []
-    for path in SRC:
+    src_paths = []
+    for spec in SRC:
+        path, _, rep = spec.partition(':')
+        rep = int(rep) if rep else 1
+        src_paths.append(path)
         n = c = 0
         for line in open(path, encoding='utf-8'):
             if not line.strip():
                 continue
             d = json.loads(line)
-            docs.append({"text": d["text"], "n": d["n_chars"], "g": group_of(d)})
+            docs.append({"text": d["text"], "n": d["n_chars"], "g": group_of(d), "rep": rep})
             n += 1
             c += d["n_chars"]
-        print("  {:<38} {:>7,}편 {:>7.1f}M자".format(path, n, c / 1e6))
-    total_chars = sum(d["n"] for d in docs)
-    print("  합계 {:,}편 / {:,}자\n".format(len(docs), total_chars))
+        print("  {:<40} {:>7,}편 {:>7.1f}M자  x{}".format(path, n, c / 1e6, rep))
+    SRC = src_paths
+    total_chars = sum(d["n"] * d["rep"] for d in docs)          # 반복 포함 (연산량 기준)
+    uniq_chars = sum(d["n"] for d in docs)
+    print("  합계 {:,}편 / 유니크 {:,}자 / 반복 포함 {:,}자\n".format(len(docs), uniq_chars, total_chars))
 
     # ── 1. 표집해서 BPE 훈련
     rng = random.Random(SEED)
@@ -129,7 +138,8 @@ def main():
     print("기본 문자 {:,} + 병합 {:,} + 특수 2\n".format(n_base, len(tok.merges)))
 
     # ── 2. vocab 곡선 (훈련에 안 쓴 문서로 측정)
-    probe = "\n\n".join(docs[i]["text"] for i in idx[len(sample):len(sample) + 300])
+    probe_ids = idx[len(sample):len(sample) + 300] or idx[:300]   # 문서가 적으면 표본 재사용
+    probe = "\n\n".join(docs[i]["text"] for i in probe_ids)
     print("=" * 78)
     print("{:>8}{:>10}{:>11}{:>11}{:>10}{:>12}".format(
         "vocab", "자/토큰", "전체토큰", "파라미터", "임베딩%", "1ep 연산"))
@@ -171,31 +181,49 @@ def main():
     #    400M 토큰이면 14GB다(16GB 머신에서 죽는다). 문서마다 uint16 배열로
     #    바꿔 담고 마지막에 이어붙이면 806MB로 끝난다.
     #    인코딩한 문서의 본문은 즉시 버려 원문 1.5GB도 회수한다.
+    # 2.1B 토큰(4.2GB)은 메모리에 못 올린다. 인코딩 즉시 .bin에 이어 쓰고, 끝나면
+    # 크기를 아는 상태에서 .npy memmap으로 청크 복사한다 — 피크 메모리는 청크 하나.
+    # train_gpt.py는 np.load(mmap_mode='r')로 읽는다.
     assert len(tok.vocab) < 65536, "uint16 초과"
-    tr_parts, va_parts = [], []
-    n_tr = n_va = 0
+    os.makedirs(DST_DIR, exist_ok=True)
+    tr_bin = os.path.join(DST_DIR, "tokens_train.bin")
+    va_bin = os.path.join(DST_DIR, "tokens_val.bin")
+    ftr, fva = open(tr_bin, 'wb'), open(va_bin, 'wb')
+    n_tr = n_va = n_tr_uniq = 0
     t0 = time.time()
     for i, d in enumerate(docs):
         ids = np.fromiter(tok.encode(d["text"]), dtype=np.uint16)
         ids = np.append(ids, np.uint16(tok.eot_id))
         if i in val_idx:
-            va_parts.append(ids); n_va += len(ids)
+            ids.tofile(fva); n_va += len(ids)
         else:
-            tr_parts.append(ids); n_tr += len(ids)
+            for _ in range(d["rep"]):
+                ids.tofile(ftr)
+            n_tr += len(ids) * d["rep"]; n_tr_uniq += len(ids)
         d["text"] = None
         if (i + 1) % 2000 == 0:
             print("  {:,}/{:,}편  train {:,}  {:.1f}분".format(
                 i + 1, len(docs), n_tr, (time.time() - t0) / 60), flush=True)
+    ftr.close(); fva.close()
 
-    os.makedirs(DST_DIR, exist_ok=True)
-    tr = np.concatenate(tr_parts) if tr_parts else np.zeros(0, np.uint16)
-    del tr_parts
-    np.save(os.path.join(DST_DIR, "tokens_train.npy"), tr)
-    va = np.concatenate(va_parts) if va_parts else np.zeros(0, np.uint16)
-    del va_parts
-    np.save(os.path.join(DST_DIR, "tokens_val.npy"), va)
+    def bin_to_npy(src, dst, n):
+        out = np.lib.format.open_memmap(dst, mode='w+', dtype=np.uint16, shape=(n,))
+        with open(src, 'rb') as f:
+            pos, chunk = 0, 50_000_000
+            while pos < n:
+                k = min(chunk, n - pos)
+                out[pos:pos + k] = np.frombuffer(f.read(k * 2), dtype=np.uint16)
+                pos += k
+        out.flush(); del out
+        os.remove(src)
+    bin_to_npy(tr_bin, os.path.join(DST_DIR, "tokens_train.npy"), n_tr)
+    bin_to_npy(va_bin, os.path.join(DST_DIR, "tokens_val.npy"), n_va)
+    tr = np.load(os.path.join(DST_DIR, "tokens_train.npy"), mmap_mode='r')
+    va = np.load(os.path.join(DST_DIR, "tokens_val.npy"), mmap_mode='r')
     json.dump({"tokenizer": TOK_OUT, "vocab_size": len(tok.vocab),
-               "chars_per_token": total_chars / (len(tr) + len(va)),
+               "chars_per_token": uniq_chars / (n_tr_uniq + n_va),
+               "n_train_tokens_unique": n_tr_uniq,
+               "repeats": {p: int(spec.partition(':')[2] or 1) for spec, p in zip(a.src, src_paths)},
                "val_every": VAL_EVERY, "n_docs": len(docs),
                "n_val_docs": len(val_idx), "sources": SRC,
                "n_train_tokens": len(tr), "n_val_tokens": len(va),
