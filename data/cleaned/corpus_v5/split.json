@@ -1,0 +1,34 @@
+{
+  "tokenizer": "data/tokenizer/bpe_v5.json",
+  "vocab_size": 21621,
+  "chars_per_token": 2.396592019393361,
+  "n_train_tokens_unique": 1097311741,
+  "repeats": {
+    "data/cleaned/books_v5/books.jsonl": 2,
+    "data/cleaned/wiki_v5/wiki_ko.jsonl": 2,
+    "data/cleaned/wiki_v5/wiki_en.jsonl": 1,
+    "data/cleaned/namu_v5/namu.jsonl": 1,
+    "data/cleaned/youtube/youtube.jsonl": 3,
+    "data/cleaned/arith_v5/arith.jsonl": 2,
+    "data/cleaned/papers/papers.jsonl": 1,
+    "data/cleaned/korean_qa/korean_qa.jsonl": 1
+  },
+  "val_every": 40,
+  "n_docs": 482447,
+  "n_val_docs": 12078,
+  "sources": [
+    "data/cleaned/books_v5/books.jsonl",
+    "data/cleaned/wiki_v5/wiki_ko.jsonl",
+    "data/cleaned/wiki_v5/wiki_en.jsonl",
+    "data/cleaned/namu_v5/namu.jsonl",
+    "data/cleaned/youtube/youtube.jsonl",
+    "data/cleaned/arith_v5/arith.jsonl",
+    "data/cleaned/papers/papers.jsonl",
+    "data/cleaned/korean_qa/korean_qa.jsonl"
+  ],
+  "n_train_tokens": 1650438077,
+  "n_val_tokens": 29652888,
+  "min_char_freq": 4,
+  "no_digit_merge": true,
+  "byte_fallback": true
+}
