@@ -95,22 +95,29 @@ def main():
     # --src 는 "경로" 또는 "경로:반복수". 반복수 k면 train 스트림에 k번 쓴다 (val은 1번).
     # 고품질 소스를 2~3회, 잡음 소스를 1회 보게 하는 출처별 epoch 가중 (notes/22 §5).
     # 셔플 순회(train_gpt.py)가 창 단위로 섞고 epoch마다 오프셋을 밀어 반복이 분산된다.
-    print("문서 로딩...", flush=True)
+    # 본문을 한 번에 메모리에 올리지 않는다 — v5는 jsonl 4.7GB라 문자열로 8GB가 넘는다.
+    # pass 1: 메타데이터(길이·그룹·반복)만. pass 2: BPE 표본 본문만. pass 3: 인코딩하며 즉시 기록.
+    def iter_docs(paths):
+        """(전역 인덱스, 경로, dict) 순서대로. 세 pass가 같은 순서를 밟는다."""
+        i = 0
+        for path in paths:
+            for line in open(path, encoding='utf-8'):
+                if line.strip():
+                    yield i, path, json.loads(line)
+                    i += 1
+
+    print("문서 로딩 (pass 1 · 메타데이터)...", flush=True)
     docs = []
-    src_paths = []
+    src_paths, rep_of = [], {}
     for spec in SRC:
         path, _, rep = spec.partition(':')
-        rep = int(rep) if rep else 1
-        src_paths.append(path)
-        n = c = 0
-        for line in open(path, encoding='utf-8'):
-            if not line.strip():
-                continue
-            d = json.loads(line)
-            docs.append({"text": d["text"], "n": d["n_chars"], "g": group_of(d), "rep": rep})
-            n += 1
-            c += d["n_chars"]
-        print("  {:<40} {:>7,}편 {:>7.1f}M자  x{}".format(path, n, c / 1e6, rep))
+        src_paths.append(path); rep_of[path] = int(rep) if rep else 1
+    per_src = collections.Counter(); per_chars = collections.Counter()
+    for i, path, d in iter_docs(src_paths):
+        docs.append({"n": d["n_chars"], "g": group_of(d), "rep": rep_of[path]})
+        per_src[path] += 1; per_chars[path] += d["n_chars"]
+    for path in src_paths:
+        print("  {:<40} {:>7,}편 {:>7.1f}M자  x{}".format(path, per_src[path], per_chars[path] / 1e6, rep_of[path]))
     SRC = src_paths
     total_chars = sum(d["n"] * d["rep"] for d in docs)          # 반복 포함 (연산량 기준)
     uniq_chars = sum(d["n"] for d in docs)
@@ -120,15 +127,24 @@ def main():
     rng = random.Random(SEED)
     idx = list(range(len(docs)))
     rng.shuffle(idx)
-    sample, got = [], 0
+    sample_ids, got = [], 0
     for i in idx:
-        sample.append(docs[i]["text"])
+        sample_ids.append(i)
         got += docs[i]["n"]
         if got >= SAMPLE_CHARS:
             break
-    sample_text = "\n\n".join(sample)
-    print("BPE 표본 {:,}자 ({:,}편, 전체의 {:.0f}%)".format(
-        len(sample_text), len(sample), len(sample_text) / total_chars * 100))
+    probe_ids = idx[len(sample_ids):len(sample_ids) + 300] or idx[:300]
+    want = set(sample_ids) | set(probe_ids)
+    print("pass 2 · 표본 본문 읽기 ({:,}편)...".format(len(want)), flush=True)
+    texts = {}
+    for i, _, d in iter_docs(src_paths):
+        if i in want:
+            texts[i] = d["text"]
+    sample_text = "\n\n".join(texts[i] for i in sample_ids)
+    probe = "\n\n".join(texts[i] for i in probe_ids)
+    del texts
+    print("BPE 표본 {:,}자 ({:,}편, 유니크의 {:.1f}%)".format(
+        len(sample_text), len(sample_ids), len(sample_text) / uniq_chars * 100))
 
     t0 = time.time()
     tok = BPE.train(sample_text, MAX_VOCAB, MIN_CHAR_FREQ,
@@ -138,8 +154,7 @@ def main():
     print("기본 문자 {:,} + 병합 {:,} + 특수 2\n".format(n_base, len(tok.merges)))
 
     # ── 2. vocab 곡선 (훈련에 안 쓴 문서로 측정)
-    probe_ids = idx[len(sample):len(sample) + 300] or idx[:300]   # 문서가 적으면 표본 재사용
-    probe = "\n\n".join(docs[i]["text"] for i in probe_ids)
+
     print("=" * 78)
     print("{:>8}{:>10}{:>11}{:>11}{:>10}{:>12}".format(
         "vocab", "자/토큰", "전체토큰", "파라미터", "임베딩%", "1ep 연산"))
@@ -191,16 +206,17 @@ def main():
     ftr, fva = open(tr_bin, 'wb'), open(va_bin, 'wb')
     n_tr = n_va = n_tr_uniq = 0
     t0 = time.time()
-    for i, d in enumerate(docs):
+    print("pass 3 · 인코딩...", flush=True)
+    for i, _, d in iter_docs(src_paths):
+        rep = docs[i]["rep"]
         ids = np.fromiter(tok.encode(d["text"]), dtype=np.uint16)
         ids = np.append(ids, np.uint16(tok.eot_id))
         if i in val_idx:
             ids.tofile(fva); n_va += len(ids)
         else:
-            for _ in range(d["rep"]):
+            for _ in range(rep):
                 ids.tofile(ftr)
-            n_tr += len(ids) * d["rep"]; n_tr_uniq += len(ids)
-        d["text"] = None
+            n_tr += len(ids) * rep; n_tr_uniq += len(ids)
         if (i + 1) % 2000 == 0:
             print("  {:,}/{:,}편  train {:,}  {:.1f}분".format(
                 i + 1, len(docs), n_tr, (time.time() - t0) / 60), flush=True)
