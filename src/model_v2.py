@@ -80,7 +80,7 @@ def apply_rope(x, freqs_cis, pos=0):
 
 class Attention(nn.Module):
     """융합 QKV + RoPE + SDPA. GQA(kv 헤드 축소) 선택 지원."""
-    def __init__(self, C, n_head, n_kv_head, drop):
+    def __init__(self, C, n_head, n_kv_head, drop, qk_norm=False):
         super().__init__()
         assert C % n_head == 0 and n_head % n_kv_head == 0
         self.nh, self.nkv, self.hd = n_head, n_kv_head, C // n_head
@@ -90,6 +90,14 @@ class Attention(nn.Module):
         self.wv = nn.Linear(C, n_kv_head * self.hd, bias=False)
         self.wo = nn.Linear(C, C, bias=False)
         self.drop = drop
+        # 헤드별 QK-Norm (run25~, fp16용). q·k를 head_dim 위에서 RMSNorm한 뒤 RoPE.
+        # fp16은 최댓값 65,504라 q·k 내적이 넘치면 NaN — 정규화하면 내적이 head_dim
+        # 안에 묶인다. bf16/fp32(M1)에서는 없어도 됐다. 학습률을 올릴 여지도 준다.
+        # 헤드별로 두는 이유: Muon(notes/20)이 헤드를 가로지르는 정규화와 충돌한다.
+        self.qk_norm = qk_norm
+        if qk_norm:
+            self.q_norm = RMSNorm(self.hd)
+            self.k_norm = RMSNorm(self.hd)
 
     def forward(self, x, freqs_cis, cache=None, pos=0):
         """cache가 주어지면 (k, v)를 이어붙이고 갱신된 캐시를 함께 돌려준다.
@@ -102,6 +110,8 @@ class Attention(nn.Module):
         q = self.wq(x).view(B, T, self.nh, self.hd).transpose(1, 2)
         k = self.wk(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
         v = self.wv(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
+        if self.qk_norm:
+            q, k = self.q_norm(q), self.k_norm(k)
         q, k = apply_rope(q, freqs_cis, pos), apply_rope(k, freqs_cis, pos)
         if cache is not None:
             pk, pv = cache
@@ -156,10 +166,10 @@ class SwiGLU(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, C, n_head, n_kv_head, drop):
+    def __init__(self, C, n_head, n_kv_head, drop, qk_norm=False):
         super().__init__()
         self.n1, self.n2 = RMSNorm(C), RMSNorm(C)
-        self.attn = Attention(C, n_head, n_kv_head, drop)
+        self.attn = Attention(C, n_head, n_kv_head, drop, qk_norm)
         self.ffn = SwiGLU(C)
         self.drop = nn.Dropout(drop)
 
@@ -182,7 +192,9 @@ class GPTv2(nn.Module):
         KV = cfg.get('n_kv_head', H)                  # 기본은 GQA 없음(=MHA)
         self.block_size = T
         self.tok_emb = nn.Embedding(V, C)             # pos_emb 없음 — RoPE가 대신한다
-        self.blocks = nn.ModuleList([Block(C, H, KV, drop) for _ in range(L)])
+        qk = bool(cfg.get('qk_norm', False))       # 구 체크포인트엔 키가 없다 → False
+        self.z_loss = float(cfg.get('z_loss', 0.0))  # 0이면 기존과 동일
+        self.blocks = nn.ModuleList([Block(C, H, KV, drop, qk) for _ in range(L)])
         self.norm_f = RMSNorm(C)
         self.head = nn.Linear(C, V, bias=False)
         self.head.weight = self.tok_emb.weight        # weight tying
@@ -214,7 +226,14 @@ class GPTv2(nn.Module):
             logits = self.head(self.norm_f(x))
             if targets is None:
                 return logits, None
-            return logits, F.cross_entropy(logits.view(B * T, -1), targets.view(B * T))
+            loss = F.cross_entropy(logits.view(B * T, -1), targets.view(B * T))
+            if self.z_loss > 0 and self.training:
+                # z-loss (PaLM): log Z = logsumexp(logits)를 0 근처에 묶는다.
+                # softmax의 분모가 fp16 범위를 넘지 않게 하고, logits가 통째로 떠다니는
+                # 걸(loss엔 안 보이는 자유도) 막는다. 계수 1e-4가 표준.
+                lz = torch.logsumexp(logits.float(), dim=-1)
+                loss = loss + self.z_loss * (lz ** 2).mean()
+            return logits, loss
         new = []
         for blk, c in zip(self.blocks, caches):
             x, c = blk(x, f, c, pos)

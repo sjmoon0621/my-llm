@@ -237,6 +237,23 @@ def main():
     p.add_argument('--data', default='data/cleaned/webnovel/episodes.jsonl')
     p.add_argument('--tokenizer', default='data/tokenizer/bpe_4096.json',
                    help="BPE json 경로, 또는 'none'이면 char-level")
+    # ── Colab/CUDA (run25~). 전부 M1에는 없던 것이고 400M 런에 그대로 실려 간다.
+    p.add_argument('--device', default='auto', choices=['auto', 'cuda', 'mps', 'cpu'])
+    p.add_argument('--amp', default='auto', choices=['auto', 'on', 'off'],
+                   help='fp16 autocast + GradScaler. auto=cuda에서만 켬. T4는 fp16 텐서 코어가 '
+                        'fp32의 8배라 필수. MPS는 bf16이 오히려 느려서(notes/22) 끈다')
+    p.add_argument('--qk-norm', action='store_true',
+                   help='헤드별 QK-Norm. fp16에서 q·k 내적 오버플로 방지 (model_v2.py)')
+    p.add_argument('--z-loss', type=float, default=0.0,
+                   help='z-loss 계수. fp16이면 1e-4 권장 (PaLM). 0이면 없음')
+    p.add_argument('--schedule', default='cosine', choices=['cosine', 'wsd'],
+                   help='wsd = warmup-stable-decay. 중간이 평평해서 세션이 끊겨도 --resume이 '
+                        '스케줄을 안 어긋내고, 총 길이를 나중에 늘려도 된다')
+    p.add_argument('--decay-frac', type=float, default=0.2,
+                   help='wsd의 감쇠 구간 비율 (마지막 20%%)')
+    p.add_argument('--save-minutes', type=float, default=0,
+                   help='이 분마다 last.pt 저장 (eval 주기와 별개). Colab처럼 세션이 죽는 '
+                        '환경용. 0이면 eval 때만')
     p.add_argument('--resume', action='store_true')
     p.add_argument('--reset-best', action='store_true',
                    help='재개할 때 best_val 기준을 새로 잡는다. eval 방식이 바뀌어 '
@@ -284,7 +301,16 @@ def main():
                    choices=['auto', 'bar', 'plain', 'off'])
     a = p.parse_args()
 
-    device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+    if a.device == 'auto':
+        device = ('cuda' if torch.cuda.is_available() else
+                  'mps' if torch.backends.mps.is_available() else 'cpu')
+    else:
+        device = a.device
+    use_amp = (a.amp == 'on') or (a.amp == 'auto' and device == 'cuda')
+    scaler = torch.amp.GradScaler('cuda') if use_amp else None
+    if device == 'cuda':
+        print("CUDA: {} · AMP {}".format(torch.cuda.get_device_name(0), 'fp16' if use_amp else 'off'))
+        torch.backends.cuda.matmul.allow_tf32 = True     # 무료 정밀도 트레이드 (Ampere+)
     OUT = 'runs/{}'.format(a.run)
     os.makedirs(OUT, exist_ok=True)
 
@@ -366,6 +392,10 @@ def main():
                head_bias=a.head_bias, arch=a.arch)
     if a.arch == 'v2' and a.n_kv_head:
         cfg['n_kv_head'] = a.n_kv_head
+    if a.qk_norm:
+        cfg['qk_norm'] = True
+    if a.z_loss > 0:
+        cfg['z_loss'] = a.z_loss
     # cfg에 arch를 넣어두면 04_generate.py 등이 체크포인트만 보고 클래스를 고를 수 있다.
     # 구 체크포인트(run 01~09)는 키가 없으므로 v1으로 읽힌다.
     Model = GPTv2 if a.arch == 'v2' else GPT
@@ -449,6 +479,14 @@ def main():
     def lr_at(i):
         if i < a.warmup:
             return a.lr * i / a.warmup
+        if a.schedule == 'wsd':
+            # warmup → stable(평평) → decay(마지막 decay_frac 구간에서 선형 하강).
+            # 평평한 구간이 길어서 --resume이나 max_iters 연장이 스케줄을 안 깨뜨린다.
+            dec_start = int(a.max_iters * (1 - a.decay_frac))
+            if i < dec_start:
+                return a.lr
+            r = (i - dec_start) / max(1, a.max_iters - dec_start)
+            return a.lr + (a.min_lr - a.lr) * r
         r = (i - a.warmup) / max(1, a.max_iters - a.warmup)
         return a.min_lr + 0.5 * (a.lr - a.min_lr) * (1 + math.cos(math.pi * r))
 
@@ -469,6 +507,7 @@ def main():
         time.strftime("%Y-%m-%d %H:%M"), a.run, n_params / 1e6,
         a.n_layer, a.n_embd, vocab_size, a.max_iters, epochs))
 
+    last_save = time.time()
     for it in range(start_iter, a.max_iters + 1):
         lr = lr_at(it)
         for g in opt.param_groups:
@@ -518,14 +557,29 @@ def main():
         tot = torch.zeros((), device=device)        # 장치에서 누적 — 동기화는 스텝 끝에 한 번
         for _ in range(a.grad_accum):
             xb, yb = get_batch('train')
-            _, loss = model(xb, yb)
-            (loss / a.grad_accum).backward()
+            with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=use_amp):
+                _, loss = model(xb, yb)
+            if use_amp:
+                scaler.scale(loss / a.grad_accum).backward()
+            else:
+                (loss / a.grad_accum).backward()
             tot += loss.detach() / a.grad_accum
+        if use_amp:
+            scaler.unscale_(opt)                    # clip은 원래 스케일에서
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        if use_amp:
+            scaler.step(opt); scaler.update()
+        else:
+            opt.step()
 
         tot = tot.item()
         ema = tot if ema is None else 0.98 * ema + 0.02 * tot
+        if a.save_minutes and time.time() - last_save > a.save_minutes * 60:
+            torch.save({**base, 'model': model.state_dict(),
+                        'optimizer': opt.state_dict(), 'iter': it, 'best_val': best,
+                        'trav': {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}},
+                       '{}/last.pt'.format(OUT))
+            last_save = time.time()
         # MPS 캐싱 할당자는 텐서 모양이 바뀔 때마다 블록을 새로 잡고 옛것을 잘 재활용
         # 못 한다. 길이 버킷팅처럼 모양이 계속 바뀌면 캐시가 물리 메모리를 넘어
         # 스왑에 빠진다 (run24 실측: 22M 모델이 GPU 17GB, 2.7 -> 77 s/step).
@@ -553,7 +607,7 @@ def main():
             C=a.n_embd, L=a.n_layer, H=a.n_head, T=a.block_size,
             ctx=a.block_size * cpt, do=a.dropout,
             tpp=a.max_iters * tps / n_params,
-            lr=a.lr, mlr=a.min_lr, wu=a.warmup, B=a.batch_size,
+            lr=a.lr, mlr=a.min_lr, wu=a.warmup, sched=a.schedule, B=a.batch_size,
             ei=a.eval_interval, en=a.eval_iters, dev=device, mins=mins,
             best=best, bppl=math.exp(best), bpc=best / cpt,
             rows=rows, si=a.snap_interval))
@@ -590,7 +644,7 @@ MANIFEST = """# {run}
 | | |
 |---|---|
 | 스크립트 | `src/train_gpt.py` |
-| lr | {lr} -> {mlr} (warmup {wu} + cosine) |
+| lr | {lr} -> {mlr} (warmup {wu} + {sched}) |
 | batch x block | {B} x {T} |
 | eval | {ei}스텝마다 {en}배치 |
 | 장비 | {dev} |
