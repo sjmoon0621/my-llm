@@ -39,17 +39,16 @@ HELP = """/help              이 도움말
 
 
 def state(sess, lm):
-    return dict(model=lm.info(), ckpt=os.path.relpath(lm.ckpt, _paths.ROOT), mode=sess.mode, commands=COMMANDS,
+    return dict(model=lm.info(), ckpt=lm.ckpt, mode=sess.mode, commands=COMMANDS,
                 tools=dict(sess.tools), rag_min=sess.rag_min, rag_k=sess.rag_k,
                 keep_turns=sess.keep_turns, block=lm.block, **sess.gen)
 
 
 def models():
-    """runs/*/best.pt 중 SFT(특수 토큰 있는) 것. 웹 UI의 모델 선택용."""
-    out = []
-    for p in sorted(glob.glob(os.path.join(_paths.ROOT, 'runs/*/best.pt'))):
-        if 'sft' in os.path.basename(os.path.dirname(p)):   # 체크포인트를 다 열어보지 않고 폴더 이름으로
-            out.append(os.path.relpath(p, _paths.ROOT))
+    """models_dir 안의 체크포인트: <run>/best.pt(SFT 폴더만) 또는 바로 아래 *.pt. 웹 UI의 모델 선택용."""
+    d = _paths.config()['models_dir']
+    out = [p for p in sorted(glob.glob(os.path.join(d, '*/best.pt'))) if 'sft' in os.path.basename(os.path.dirname(p))]
+    out += sorted(glob.glob(os.path.join(d, '*.pt')))
     return out
 
 
@@ -89,6 +88,8 @@ def apply(line, sess, lm):
         return lm, '\n'.join(models())
     if cmd == 'model' and args:
         p = args[0] if os.path.isabs(args[0]) else os.path.join(_paths.ROOT, args[0])
+        if not os.path.exists(p):
+            return lm, '없음: {}'.format(p)
         lm = LM(p, lm.dev); sess.lm = lm
         sess.mode = 'auto' if 'tool' in lm.special else 'forced'
         return lm, lm.info()

@@ -30,3 +30,7 @@ __pycache__/
 
 # ── 시각화 산출물 (visualize/viz.py 로 재생성)
 visualize/out/
+
+# ── 하네스 앱 빌드 산출물
+harness/build/
+harness/dist/

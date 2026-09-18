@@ -12,7 +12,7 @@ import re
 
 import _paths                                    # noqa: F401
 from bm25 import BM25, terms_of
-from index import OUT as WIKI_INDEX, Passages
+from index import Passages
 
 # ── calc ─────────────────────────────────────────────────────────────
 _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
@@ -72,9 +72,10 @@ def clock():
 
 # ── search ───────────────────────────────────────────────────────────
 class Search:
-    def __init__(self, d=WIKI_INDEX):
+    def __init__(self, d=None):
+        d = d or _paths.config()['index_dir']
         if not os.path.exists(os.path.join(d, 'bm25_terms.json')):
-            raise FileNotFoundError('색인이 없다: harness/src/index.py 먼저')
+            raise FileNotFoundError('색인이 없다: {} (harness/src/index.py로 만든다)'.format(d))
         self.bm, self.ps = BM25.load(d), Passages(d)
 
     def __call__(self, q, k=3):

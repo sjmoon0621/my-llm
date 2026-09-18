@@ -90,7 +90,7 @@ async function refresh(){const s=await (await fetch('/api/state')).json();applyS
 function applyState(s){ CMDS=s.commands||CMDS;
   $('#minfo').textContent=s.model; $('#mode').textContent='('+s.mode+')';
   const sel=$('#model'); sel.innerHTML='';
-  for(const m of s.models){const o=document.createElement('option');o.value=m;o.textContent=m.replace(/^runs\//,'').replace(/\/best\.pt$/,'');o.selected=(m===s.ckpt);sel.appendChild(o);}
+  for(const m of s.models){const o=document.createElement('option');o.value=m;o.textContent=m.split('/').slice(-2).join('/').replace(/\/best\.pt$/,'');o.selected=(m===s.ckpt);sel.appendChild(o);}
   for(const c of document.querySelectorAll('[data-tool]')) c.checked=!!s.tools[c.dataset.tool];
   const map={rag:s.rag_min,k:s.rag_k,hist:s.keep_turns,temp:s.temp,n:s.n,rep:s.rep};
   for(const i of document.querySelectorAll('[data-cmd]')) i.value=map[i.dataset.cmd];
