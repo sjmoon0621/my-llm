@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ko"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>my-llm harness</title>
+<style>
+ :root{--bg:#0f1115;--fg:#e6e6e6;--dim:#8b93a7;--acc:#6ea8fe;--card:#171a21;--line:#2a2f3a;--user:#1f2a3d;--tool:#1a2420}
+ @media(prefers-color-scheme:light){:root{--bg:#f6f7f9;--fg:#1a1a1a;--dim:#666;--card:#fff;--line:#dde1e8;--user:#e8f0fe;--tool:#eef6ef}}
+ *{box-sizing:border-box} html,body{height:100%}
+ body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo",sans-serif;display:flex}
+ aside{width:270px;flex:none;border-right:1px solid var(--line);padding:16px;overflow:auto;background:var(--card)}
+ aside h1{font-size:15px;margin:0 0 2px} aside .sub{font-size:12px;color:var(--dim);margin-bottom:14px;word-break:break-all}
+ aside h2{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.04em;margin:16px 0 6px}
+ aside label{display:flex;justify-content:space-between;align-items:center;font-size:13px;margin:4px 0;gap:8px}
+ aside input[type=number],aside select{width:90px;padding:4px 6px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:inherit;font-size:13px}
+ aside select{width:100%}
+ main{flex:1;display:flex;flex-direction:column;min-width:0}
+ #log{flex:1;overflow:auto;padding:24px 0}
+ .msg{max-width:760px;margin:0 auto 14px;padding:0 20px;display:flex;flex-direction:column}
+ .msg .b{padding:10px 14px;border-radius:12px;white-space:pre-wrap;word-break:break-word;max-width:100%}
+ .user .b{background:var(--user);align-self:flex-end}
+ .bot .b{background:var(--card);border:1px solid var(--line);align-self:flex-start}
+ .sys .b{background:transparent;color:var(--dim);font-size:13px;border:1px dashed var(--line);align-self:stretch;font-family:ui-monospace,Menlo,monospace}
+ .tool{align-self:flex-start;font-size:12px;color:var(--dim);background:var(--tool);border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin-bottom:6px;max-width:100%;cursor:pointer}
+ .tool b{color:var(--fg);font-weight:600} .tool .p{display:none;margin-top:6px;color:var(--fg);white-space:pre-wrap}
+ .tool.open .p{display:block}
+ .meta{font-size:11px;color:var(--dim);margin-top:4px;align-self:flex-start}
+ form{border-top:1px solid var(--line);padding:12px 20px;background:var(--card)}
+ .row{max-width:760px;margin:0 auto;display:flex;gap:10px;align-items:flex-end}
+ textarea{flex:1;min-height:44px;max-height:200px;padding:10px 12px;border-radius:10px;resize:none;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:inherit}
+ button{padding:10px 18px;border:0;border-radius:8px;background:var(--acc);color:#08121f;font-weight:600;cursor:pointer;font-size:14px}
+ button:disabled{opacity:.5;cursor:default}
+ .hint{max-width:760px;margin:6px auto 0;font-size:11px;color:var(--dim)}
+ #ctx{font-size:11px;color:var(--dim);white-space:pre-wrap;font-family:ui-monospace,Menlo,monospace;max-height:220px;overflow:auto}
+ .row{position:relative}
+ #pal{position:absolute;left:0;right:0;bottom:calc(100% + 8px);background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.25);padding:6px;display:none;max-height:300px;overflow:auto;z-index:5}
+ #pal.show{display:block}
+ #pal div{padding:6px 10px;border-radius:6px;cursor:pointer;display:flex;gap:10px;align-items:baseline;font-size:13px}
+ #pal div.on{background:var(--user)}
+ #pal .c{font-family:ui-monospace,Menlo,monospace;color:var(--acc);min-width:150px} #pal .d{color:var(--dim)}
+ @media(max-width:720px){aside{display:none}}
+</style>
+<aside>
+ <h1>my-llm harness</h1>
+ <div class=sub id=minfo>…</div>
+ <h2>모델</h2>
+ <select id=model></select>
+ <h2>도구 <span id=mode style="font-weight:400;text-transform:none"></span></h2>
+ <label>calc <input type=checkbox data-tool=calc></label>
+ <label>clock <input type=checkbox data-tool=clock></label>
+ <label>search (RAG) <input type=checkbox data-tool=search></label>
+ <label>search 문턱 <input type=number step=1 data-cmd=rag></label>
+ <label>지문 개수 <input type=number min=1 max=5 data-cmd=k></label>
+ <h2>문맥</h2>
+ <label>이전 턴 수 <input type=number min=0 max=10 data-cmd=hist></label>
+ <h2>샘플링</h2>
+ <label>temperature <input type=number step=.05 data-cmd=temp></label>
+ <label>최대 토큰 <input type=number step=10 data-cmd=n></label>
+ <label>반복 페널티 <input type=number step=.05 data-cmd=rep></label>
+ <h2>마지막 턴 문맥</h2>
+ <div id=ctx>아직 턴이 없다</div>
+</aside>
+<main>
+ <div id=log></div>
+ <form id=f>
+  <div class=row>
+   <div id=pal></div>
+   <textarea id=q placeholder="메시지 (Enter 전송 · Shift+Enter 줄바꿈 · /help)" rows=1></textarea>
+   <button id=send>보내기</button>
+  </div>
+  <div class=hint id=hint></div>
+ </form>
+</main>
+<script>
+const $=s=>document.querySelector(s), log=$('#log'), q=$('#q'), send=$('#send');
+let busy=false, CMDS=[], palIdx=0;
+
+function add(cls, text){const d=document.createElement('div');d.className='msg '+cls;
+  const b=document.createElement('div');b.className='b';b.textContent=text;d.appendChild(b);log.appendChild(d);
+  log.scrollTop=log.scrollHeight;return d;}
+function toolCard(ev){const t=document.createElement('div');t.className='tool';
+  if(ev.name==='search'){const r=ev.result[0];
+    t.innerHTML='⚙ <b>search</b> '+r.score+' 《'+esc(r.title)+'》 <span class=p></span>';
+    t.querySelector('.p').textContent=ev.result.map(x=>'《'+x.title+'》 '+x.text).join('\n\n');
+    t.onclick=()=>t.classList.toggle('open');}
+  else{t.innerHTML='⚙ <b>'+ev.name+'</b> '+esc(ev.arg||'')+' → '+esc(String(ev.result));}
+  return t;}
+function esc(s){return s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+
+async function refresh(){const s=await (await fetch('/api/state')).json();applyState(s);}
+function applyState(s){ CMDS=s.commands||CMDS;
+  $('#minfo').textContent=s.model; $('#mode').textContent='('+s.mode+')';
+  const sel=$('#model'); sel.innerHTML='';
+  for(const m of s.models){const o=document.createElement('option');o.value=m;o.textContent=m.replace(/^runs\//,'').replace(/\/best\.pt$/,'');o.selected=(m===s.ckpt);sel.appendChild(o);}
+  for(const c of document.querySelectorAll('[data-tool]')) c.checked=!!s.tools[c.dataset.tool];
+  const map={rag:s.rag_min,k:s.rag_k,hist:s.keep_turns,temp:s.temp,n:s.n,rep:s.rep};
+  for(const i of document.querySelectorAll('[data-cmd]')) i.value=map[i.dataset.cmd];
+}
+async function cmd(line){const r=await (await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({line})})).json();
+  applyState(r.state);return r.message;}
+
+$('#model').onchange=async e=>{add('sys','/model '+e.target.value);add('sys',await cmd('/model '+e.target.value));};
+for(const c of document.querySelectorAll('[data-tool]')) c.onchange=async e=>{add('sys',await cmd('/tools '+e.target.dataset.tool+' '+(e.target.checked?'on':'off')));};
+for(const i of document.querySelectorAll('[data-cmd]')) i.onchange=async e=>{add('sys',await cmd('/'+e.target.dataset.cmd+' '+e.target.value));};
+
+async function chat(msg){
+  busy=true;send.disabled=true;
+  const d=document.createElement('div');d.className='msg bot';log.appendChild(d);
+  const b=document.createElement('div');b.className='b';b.textContent='';
+  const meta=document.createElement('div');meta.className='meta';
+  const res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({msg})});
+  const rd=res.body.getReader(),dec=new TextDecoder();let buf='';
+  while(true){const {value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});
+    let i;while((i=buf.indexOf('\n\n'))>=0){const line=buf.slice(0,i).trim();buf=buf.slice(i+2);if(!line.startsWith('data: '))continue;
+      const ev=JSON.parse(line.slice(6));
+      if(ev.type==='tool'){if(ev.name)d.appendChild(toolCard(ev));d.appendChild(b);}
+      else if(ev.type==='delta'){b.textContent+=ev.text;}
+      else if(ev.type==='done'){meta.textContent=ev.n+'토큰 · '+ev.sec+'s · '+Math.round(ev.n/Math.max(ev.sec,.01))+' tok/s · 프롬프트 '+ev.prompt_tokens+'토큰';d.appendChild(meta);$('#ctx').textContent=ev.ctx;}
+      log.scrollTop=log.scrollHeight;}}
+  if(!b.parentNode)d.appendChild(b);
+  busy=false;send.disabled=false;q.focus();
+}
+$('#f').onsubmit=async e=>{e.preventDefault();const t=q.value.trim();if(!t||busy)return;q.value='';q.style.height='auto';
+  if(t.startsWith('/')){add('sys','> '+t);add('sys',await cmd(t));return;}
+  add('user',t);await chat(t);};
+// `/` 팝업 — Claude Code처럼 입력창 위에 명령 목록. ↑↓ 이동, Tab/Enter 선택, Esc 닫기
+const pal=$('#pal');
+function palItems(){const t=q.value;if(!t.startsWith('/')||t.includes(' ')&&!t.endsWith(' '))return [];
+  const p=t.slice(1).trim().split(' ')[0];return CMDS.filter(c=>c[0].startsWith(p));}
+function renderPal(){const items=palItems();pal.innerHTML='';if(!items.length||q.value.includes(' ')){pal.classList.remove('show');return;}
+  palIdx=Math.min(palIdx,items.length-1);
+  items.forEach((c,i)=>{const d=document.createElement('div');d.className=i===palIdx?'on':'';
+    d.innerHTML='<span class=c>/'+c[0]+' '+esc(c[1])+'</span><span class=d>'+esc(c[2])+'</span>';
+    d.onmousedown=e=>{e.preventDefault();pick(c);};pal.appendChild(d);});
+  pal.classList.add('show');
+  const on=pal.querySelector('.on');if(on)on.scrollIntoView({block:'nearest'});}   // 선택 항목이 보이게 스크롤
+function pick(c){q.value='/'+c[0]+(c[1]?' ':'');pal.classList.remove('show');q.focus();
+  if(!c[1]){$('#f').requestSubmit();}}
+q.addEventListener('input',()=>{palIdx=0;renderPal();});
+q.addEventListener('keydown',e=>{
+  const open=pal.classList.contains('show'),items=palItems();
+  if(open&&e.key==='ArrowDown'){e.preventDefault();palIdx=(palIdx+1)%items.length;renderPal();return;}
+  if(open&&e.key==='ArrowUp'){e.preventDefault();palIdx=(palIdx-1+items.length)%items.length;renderPal();return;}
+  if(open&&(e.key==='Tab'||e.key==='Enter')){e.preventDefault();pick(items[palIdx]);return;}
+  if(e.key==='Escape'){pal.classList.remove('show');return;}
+  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#f').requestSubmit();}});
+q.addEventListener('blur',()=>setTimeout(()=>pal.classList.remove('show'),150));
+q.addEventListener('input',()=>{q.style.height='auto';q.style.height=Math.min(200,q.scrollHeight)+'px';});
+refresh();q.focus();
+</script>
+</html>

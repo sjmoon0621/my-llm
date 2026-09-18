@@ -96,3 +96,25 @@ class LM:
 
     def decode(self, ids):
         return self.tok.decode(ids).replace('<|endoftext|>', '')
+
+
+class Streamer:
+    """토큰 → 화면에 찍을 글자 델타. 바이트 폴백 토큰이 반쯤 온 상태(U+FFFD)를 찍지 않도록
+    `hold`토큰 뒤에서 따라간다. CLI·웹이 같이 쓴다."""
+    def __init__(self, lm, hold=3):
+        self.lm, self.hold, self.ids, self.printed = lm, hold, [], ''
+
+    def feed(self, t):
+        self.ids.append(t)
+        if len(self.ids) <= self.hold:
+            return ''
+        text = self.lm.decode(self.ids[:-self.hold])
+        d = text[len(self.printed):] if len(text) > len(self.printed) else ''
+        self.printed = text if d else self.printed
+        return d
+
+    def finish(self):
+        full = self.lm.decode(self.ids)
+        d = full[len(self.printed):]
+        self.printed = full
+        return d
