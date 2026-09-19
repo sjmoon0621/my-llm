@@ -254,6 +254,9 @@ def main():
     p.add_argument('--save-minutes', type=float, default=0,
                    help='이 분마다 last.pt 저장 (eval 주기와 별개). Colab처럼 세션이 죽는 '
                         '환경용. 0이면 eval 때만')
+    p.add_argument('--max-minutes', type=float, default=0,
+                   help='벽시계로 이 분이 지나면 last.pt를 저장하고 깨끗이 종료. Kaggle(12h)·Colab처럼 '
+                        '세션이 강제로 끊기는 환경에서 끊기기 전에 나오려고. 0이면 없음. --resume으로 이어감')
     p.add_argument('--compile', action='store_true',
                    help='torch.compile로 훈련 스텝만 컴파일. eval·생성은 원본(동적 모양이라 '
                         '컴파일하면 토큰마다 재컴파일). 첫 스텝에 1~2분 컴파일. CUDA 전용')
@@ -515,6 +518,7 @@ def main():
         a.n_layer, a.n_embd, vocab_size, a.max_iters, epochs))
 
     last_save = time.time()
+    time_up = False
     for it in range(start_iter, a.max_iters + 1):
         lr = lr_at(it)
         for g in opt.param_groups:
@@ -587,6 +591,13 @@ def main():
                         'trav': {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}},
                        '{}/last.pt'.format(OUT))
             last_save = time.time()
+        if a.max_minutes and time.time() - t0 > a.max_minutes * 60:
+            torch.save({**base, 'model': model.state_dict(),
+                        'optimizer': opt.state_dict(), 'iter': it, 'best_val': best,
+                        'trav': {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}},
+                       '{}/last.pt'.format(OUT))
+            time_up = True
+            break
         # MPS 캐싱 할당자는 텐서 모양이 바뀔 때마다 블록을 새로 잡고 옛것을 잘 재활용
         # 못 한다. 길이 버킷팅처럼 모양이 계속 바뀌면 캐시가 물리 메모리를 넘어
         # 스왑에 빠진다 (run24 실측: 22M 모델이 GPU 17GB, 2.7 -> 77 s/step).
@@ -599,6 +610,11 @@ def main():
 
     bar.close()
     mins = (time.time() - t0) / 60
+    if time_up:
+        say("시간 한도 {:.0f}분 · step {}에서 last.pt 저장 후 종료 (best val {:.4f}) · --resume으로 이어감".format(
+            a.max_minutes, it, best))
+        logf.close()
+        return
     say("=" * 76)
     say("완료 · best val {:.4f} (ppl {:.1f}, 글자당 {:.4f}) · {:.1f}분".format(
         best, math.exp(best), best / cpt, mins))
