@@ -29,8 +29,10 @@ import time
 
 import numpy as np
 
+from contextlib import nullcontext as _nullctx
 SEED_TRAV = 20260915          # 셔플 순회용 — epoch 번호를 더해 epoch마다 다른 순서
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.nn import functional as F
 
@@ -307,15 +309,34 @@ def main():
                    choices=['auto', 'bar', 'plain', 'off'])
     a = p.parse_args()
 
+    # ── 다중 GPU (DDP). torchrun이 RANK/WORLD_SIZE/LOCAL_RANK를 준다. 단일 실행이면 그대로.
+    #    데이터 병렬: 각 프로세스가 자기 GPU에 모델 전체를 두고 서로 다른 창을 읽어 grad를 평균한다.
+    #    --grad-accum은 **전체** 기준이라 스텝당 토큰·순회 포인터·체크포인트가 GPU 수와 무관하게 같다.
+    world = int(os.environ.get('WORLD_SIZE', 1))
+    rank = int(os.environ.get('RANK', 0))
+    local_rank = int(os.environ.get('LOCAL_RANK', 0))
+    ddp = world > 1
+    master = rank == 0
+    if ddp:
+        dist.init_process_group('nccl' if torch.cuda.is_available() else 'gloo')
+        if not master:
+            sys.stdout = open(os.devnull, 'w')       # 로그·저장·eval은 rank 0만
+        assert a.grad_accum % world == 0, '--grad-accum은 GPU 수의 배수여야 한다'
+    accum_local = a.grad_accum // world
+
     if a.device == 'auto':
         device = ('cuda' if torch.cuda.is_available() else
                   'mps' if torch.backends.mps.is_available() else 'cpu')
     else:
         device = a.device
-    use_amp = (a.amp == 'on') or (a.amp == 'auto' and device == 'cuda')
+    if ddp and device == 'cuda':
+        device = 'cuda:{}'.format(local_rank)
+        torch.cuda.set_device(local_rank)
+    use_amp = (a.amp == 'on') or (a.amp == 'auto' and device.startswith('cuda'))
     scaler = torch.amp.GradScaler('cuda') if use_amp else None
-    if device == 'cuda':
-        print("CUDA: {} · AMP {}".format(torch.cuda.get_device_name(0), 'fp16' if use_amp else 'off'))
+    if device.startswith('cuda'):
+        print("CUDA: {} · AMP {}{}".format(torch.cuda.get_device_name(local_rank), 'fp16' if use_amp else 'off',
+                                            ' · DDP {}장'.format(world) if ddp else ''))
         torch.backends.cuda.matmul.allow_tf32 = True     # 무료 정밀도 트레이드 (Ampere+)
     OUT = 'runs/{}'.format(a.run)
     os.makedirs(OUT, exist_ok=True)
@@ -383,10 +404,12 @@ def main():
             ix = np.random.randint(len(d) - a.block_size - 1, size=a.batch_size)
         else:
             d = train_data
-            if _trav['order'] is None or _trav['ptr'] + a.batch_size > _n_win:
+            step = a.batch_size * world                    # 모든 rank가 같은 포인터를 같은 폭으로 민다
+            if _trav['order'] is None or _trav['ptr'] + step > _n_win:
                 _new_epoch(_trav['epoch'] + (0 if _trav['order'] is None else 1))
-            w = _trav['order'][_trav['ptr']:_trav['ptr'] + a.batch_size]
-            _trav['ptr'] += a.batch_size
+            base_ = _trav['ptr'] + rank * a.batch_size     # rank r은 자기 조각만 읽는다
+            w = _trav['order'][base_:base_ + a.batch_size]
+            _trav['ptr'] += step
             ix = w * a.block_size + _trav['off']
         x = np.stack([d[i:i + a.block_size] for i in ix]).astype(np.int64)
         y = np.stack([d[i + 1:i + a.block_size + 1] for i in ix]).astype(np.int64)
@@ -408,8 +431,13 @@ def main():
     model = Model(cfg, a.dropout).to(device)
     n_params = sum(q.numel() for q in model.parameters())
     # 훈련 스텝 전용 컴파일 래퍼. 파라미터는 model과 공유하므로 저장·eval은 model을 그대로 쓴다.
-    train_model = torch.compile(model) if (a.compile and device == 'cuda') else model
-    if a.compile and device != 'cuda':
+    train_model = model
+    if ddp:
+        train_model = nn.parallel.DistributedDataParallel(
+            model, device_ids=[local_rank] if device.startswith('cuda') else None)
+    if a.compile and device.startswith('cuda'):
+        train_model = torch.compile(train_model)
+    if a.compile and not device.startswith('cuda'):
         print("--compile은 CUDA에서만 켠다 (MPS 무시)")
     n_emb = vocab_size * a.n_embd
 
@@ -502,16 +530,26 @@ def main():
 
     base = dict(cfg=cfg, tokenizer=tok_meta, chars_per_token=cpt)
     hist, t0, ema = [], time.time(), None
-    bar = Progress(a.max_iters, mode=a.progress)
+    bar = Progress(a.max_iters, mode=a.progress if master else 'off')
 
     # 진행 막대는 사람이 보는 것, train.log는 나중에 되짚는 것 — 둘을 나눈다.
     # 터미널에서 직접 돌려도 로그가 남으므로 진행 상황을 따로 확인할 수 있다.
-    logf = open('{}/train.log'.format(OUT), 'a', encoding='utf-8')
+    logf = open('{}/train.log'.format(OUT), 'a', encoding='utf-8') if master else None
 
     def say(text):
+        if not master:
+            return
         bar.write(text)
         logf.write(text + "\n")
         logf.flush()
+
+    def shared(flag):
+        """rank 0의 판단(조기종료·시간 한도)을 모두에게. 한쪽만 break하면 나머지가 all-reduce에서 영원히 기다린다."""
+        if not ddp:
+            return flag
+        t = torch.tensor([1 if flag else 0], device=device if device.startswith('cuda') else 'cpu')
+        dist.broadcast(t, 0)
+        return bool(t.item())
 
     say("# {} · {} · {:.2f}M · {}층 {}차원 · vocab {:,} · {:,}스텝 {:.2f}epoch".format(
         time.strftime("%Y-%m-%d %H:%M"), a.run, n_params / 1e6,
@@ -525,38 +563,42 @@ def main():
             g['lr'] = lr
 
         if it % a.eval_interval == 0:
-            L = evaluate()
-            hist.append((it, L['train'], L['val']))
-            say("\nstep {:>5}  train {:.4f}  val {:.4f}  (ppl {:>6.1f})  "
-                "글자당 {:.4f}  격차 {:+.4f}  {:.1f}분".format(
-                    it, L['train'], L['val'], math.exp(L['val']),
-                    L['val'] / cpt, L['val'] - L['train'],
-                    (time.time() - t0) / 60))
-            say("  -> " + repr(sample('그는')))
+            stop = False
+            if master:
+                L = evaluate()
+                hist.append((it, L['train'], L['val']))
+                say("\nstep {:>5}  train {:.4f}  val {:.4f}  (ppl {:>6.1f})  "
+                    "글자당 {:.4f}  격차 {:+.4f}  {:.1f}분".format(
+                        it, L['train'], L['val'], math.exp(L['val']),
+                        L['val'] / cpt, L['val'] - L['train'],
+                        (time.time() - t0) / 60))
+                say("  -> " + repr(sample('그는')))
 
-            # ⚠️ best를 **먼저** 갱신하고 last.pt를 저장한다.
-            #    순서가 반대면 last.pt의 best_val이 한 박자 낡아,
-            #    --resume 시 낡은 기준으로 판정해 진짜 best.pt를 덮어쓴다.
-            #    (run14 실측: last.pt 3.4580 vs 실제 best 3.3937)
-            if L['val'] < best:
-                best, bad = L['val'], 0
+                # ⚠️ best를 **먼저** 갱신하고 last.pt를 저장한다.
+                #    순서가 반대면 last.pt의 best_val이 한 박자 낡아,
+                #    --resume 시 낡은 기준으로 판정해 진짜 best.pt를 덮어쓴다.
+                #    (run14 실측: last.pt 3.4580 vs 실제 best 3.3937)
+                if L['val'] < best:
+                    best, bad = L['val'], 0
+                    torch.save({**base, 'model': model.state_dict(),
+                                'val': best, 'iter': it}, '{}/best.pt'.format(OUT))
+                else:
+                    bad += 1
+                # ⚠️ 저장을 break보다 **먼저** 한다. 순서를 바꾸면 조기종료가 걸린
+                #    마지막 구간이 통째로 날아간다 (run22 실측: 9,500 -> 9,000).
                 torch.save({**base, 'model': model.state_dict(),
-                            'val': best, 'iter': it}, '{}/best.pt'.format(OUT))
-            else:
-                bad += 1
-            # ⚠️ 저장을 break보다 **먼저** 한다. 순서를 바꾸면 조기종료가 걸린
-            #    마지막 구간이 통째로 날아간다 (run22 실측: 9,500 -> 9,000).
-            torch.save({**base, 'model': model.state_dict(),
-                        'optimizer': opt.state_dict(), 'iter': it,
-                        'best_val': best,
-                        'trav': {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}},
-                       '{}/last.pt'.format(OUT))
-            if bad >= a.patience:
-                say("\n[early stop] val이 {}회 연속 개선 없음".format(a.patience))
+                            'optimizer': opt.state_dict(), 'iter': it,
+                            'best_val': best,
+                            'trav': {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}},
+                           '{}/last.pt'.format(OUT))
+                if bad >= a.patience:
+                    say("\n[early stop] val이 {}회 연속 개선 없음".format(a.patience))
+                    stop = True
+                if it > 0 and it % a.snap_interval == 0:
+                    torch.save({**base, 'model': model.state_dict(), 'iter': it,
+                                'val': L['val']}, '{}/snap_{}.pt'.format(OUT, it))
+            if shared(stop):
                 break
-            if it > 0 and it % a.snap_interval == 0:
-                torch.save({**base, 'model': model.state_dict(), 'iter': it,
-                            'val': L['val']}, '{}/snap_{}.pt'.format(OUT, it))
 
         if it >= a.max_iters:
             break
@@ -566,15 +608,20 @@ def main():
         # 나누지 않으면 실효 배치가 커진 게 아니라 학습률이 grad_accum배가 된 셈이 된다.
         opt.zero_grad(set_to_none=True)
         tot = torch.zeros((), device=device)        # 장치에서 누적 — 동기화는 스텝 끝에 한 번
-        for _ in range(a.grad_accum):
+        for m_ in range(accum_local):
             xb, yb = get_batch('train')
-            with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=use_amp):
+            # DDP는 backward마다 grad를 all-reduce한다. 마지막 마이크로배치에서만 하도록 no_sync.
+            sync = (not ddp) or (m_ == accum_local - 1)
+            ctx = train_model.no_sync() if (ddp and not sync) else _nullctx()
+            with ctx, torch.autocast(device_type='cuda', dtype=torch.float16, enabled=use_amp):
                 _, loss = train_model(xb, yb)
             if use_amp:
-                scaler.scale(loss / a.grad_accum).backward()
+                scaler.scale(loss / accum_local).backward()
             else:
-                (loss / a.grad_accum).backward()
-            tot += loss.detach() / a.grad_accum
+                (loss / accum_local).backward()
+            tot += loss.detach() / accum_local
+        if ddp:
+            dist.all_reduce(tot, op=dist.ReduceOp.AVG)   # 로그용 loss는 GPU 평균
         if use_amp:
             scaler.unscale_(opt)                    # clip은 원래 스케일에서
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -585,17 +632,18 @@ def main():
 
         tot = tot.item()
         ema = tot if ema is None else 0.98 * ema + 0.02 * tot
-        if a.save_minutes and time.time() - last_save > a.save_minutes * 60:
+        if master and a.save_minutes and time.time() - last_save > a.save_minutes * 60:
             torch.save({**base, 'model': model.state_dict(),
                         'optimizer': opt.state_dict(), 'iter': it, 'best_val': best,
                         'trav': {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}},
                        '{}/last.pt'.format(OUT))
             last_save = time.time()
-        if a.max_minutes and time.time() - t0 > a.max_minutes * 60:
-            torch.save({**base, 'model': model.state_dict(),
-                        'optimizer': opt.state_dict(), 'iter': it, 'best_val': best,
-                        'trav': {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}},
-                       '{}/last.pt'.format(OUT))
+        if shared(bool(a.max_minutes) and time.time() - t0 > a.max_minutes * 60):
+            if master:
+                torch.save({**base, 'model': model.state_dict(),
+                            'optimizer': opt.state_dict(), 'iter': it, 'best_val': best,
+                            'trav': {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}},
+                           '{}/last.pt'.format(OUT))
             time_up = True
             break
         # MPS 캐싱 할당자는 텐서 모양이 바뀔 때마다 블록을 새로 잡고 옛것을 잘 재활용
@@ -610,6 +658,11 @@ def main():
 
     bar.close()
     mins = (time.time() - t0) / 60
+    if ddp:
+        dist.barrier()
+        if not master:
+            dist.destroy_process_group()
+            return
     if time_up:
         say("시간 한도 {:.0f}분 · step {}에서 last.pt 저장 후 종료 (best val {:.4f}) · --resume으로 이어감".format(
             a.max_minutes, it, best))
