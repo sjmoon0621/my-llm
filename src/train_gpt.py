@@ -307,6 +307,8 @@ def main():
     p.add_argument('--min-char-freq', type=int, default=5)
     p.add_argument('--progress', default='auto',
                    choices=['auto', 'bar', 'plain', 'off'])
+    p.add_argument('--progress-every', type=int, default=100,
+                   help="plain 모드에서 몇 스텝마다 한 줄 찍나 (Kaggle/Colab 로그용)")
     a = p.parse_args()
 
     # ── 다중 GPU (DDP). torchrun이 RANK/WORLD_SIZE/LOCAL_RANK를 준다. 단일 실행이면 그대로.
@@ -530,7 +532,8 @@ def main():
 
     base = dict(cfg=cfg, tokenizer=tok_meta, chars_per_token=cpt)
     hist, t0, ema = [], time.time(), None
-    bar = Progress(a.max_iters, mode=a.progress if master else 'off')
+    bar = Progress(a.max_iters, mode=a.progress if master else 'off',
+                   plain_every=a.progress_every, start=start_iter)
 
     # 진행 막대는 사람이 보는 것, train.log는 나중에 되짚는 것 — 둘을 나눈다.
     # 터미널에서 직접 돌려도 로그가 남으므로 진행 상황을 따로 확인할 수 있다.

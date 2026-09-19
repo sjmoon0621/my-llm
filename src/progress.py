@@ -22,8 +22,9 @@ def hms(sec):
 
 
 class Progress:
-    def __init__(self, total, width=26, mode="auto", plain_every=100, stream=None):
+    def __init__(self, total, width=26, mode="auto", plain_every=100, stream=None, start=0):
         self.total = total
+        self.start = start                  # --resume 시작 스텝. ETA는 이번 세션에 실제로 민 스텝으로 계산한다
         self.width = width
         self.stream = stream or sys.stdout
         self.plain_every = plain_every
@@ -37,7 +38,8 @@ class Progress:
     def _line(self, it, fields):
         frac = min(1.0, it / self.total) if self.total else 0.0
         el = time.time() - self.t0
-        eta = (el / frac - el) if frac > 1e-9 else 0.0
+        done = it - self.start              # 재개 전 스텝을 이번 세션 속도에 넣으면 ETA가 엉뚱하게 짧아진다
+        eta = (self.total - it) * el / done if done > 0 else 0.0
         extra = "  ".join("{} {}".format(k, v) for k, v in fields.items())
         filled = int(self.width * frac)
         bar = "█" * filled + "·" * (self.width - filled)
