@@ -53,6 +53,7 @@ from train_gpt import GPT                                      # noqa: E402
 from model_v2 import GPTv2                                     # noqa: E402
 
 USER, ASSIST = "<|user|>", "<|assistant|>"
+TOOL, RESULT, END = "<|tool|>", "<|result|>", "<|end|>"          # 도구 SFT (notes/24 §5, harness/TOOL_FORMAT.md)
 IGNORE = -100
 
 
@@ -109,7 +110,7 @@ def turns_of(p):
     return [(p['question'], p['answer'])]
 
 
-def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None):
+def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None, special=None):
     """(x, y) 배열을 만든다. y의 마스킹된 자리는 IGNORE.
 
     다중 턴은 턴을 이어붙이고 **답변마다 따로** 마스크를 잡는다:
@@ -122,16 +123,27 @@ def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None):
     **답하는 법**을 배워야 한다. 2턴째 질문도 마찬가지로 무시한다.
     """
     X, Y, skipped = [], [], 0
-    n_multi = 0
+    n_multi = n_tool = 0
     for p in pairs:
-        ts = turns_of(p)
-        n_multi += len(ts) > 1
         ids, tgt = [], []
-        for q_s, a_s in ts:
-            q = tok.encode(q_s)
-            a = tok.encode(a_s)
-            ids += [uid] + q + [aid] + a + [eot]
-            tgt += [IGNORE] * (1 + len(q) + 1) + a + [eot]
+        if p.get('kind') == 'tool':
+            # <|user|> q <|assistant|> <|tool|>call<|end|> <|result|>result<|end|> a <|endoftext|>
+            #          [--- 무시 ---]  [------- loss -------] [----- 무시 -----] [--- loss ---]
+            # 결과 구간에 loss를 걸면 모델이 결과를 지어내는 법을 배운다. 하네스가 넣는 구간이라 무시.
+            n_tool += 1
+            t = special
+            q, call, res, a = (tok.encode(p['q']), tok.encode(p['call']), tok.encode(p['result']), tok.encode(p['a']))
+            ids = [uid] + q + [aid] + [t['tool']] + call + [t['end']] + [t['result']] + res + [t['end']] + a + [eot]
+            tgt = ([IGNORE] * (1 + len(q) + 1) + [t['tool']] + call + [t['end']]
+                   + [IGNORE] * (1 + len(res) + 1) + a + [eot])
+        else:
+            ts = turns_of(p)
+            n_multi += len(ts) > 1
+            for q_s, a_s in ts:
+                q = tok.encode(q_s)
+                a = tok.encode(a_s)
+                ids += [uid] + q + [aid] + a + [eot]
+                tgt += [IGNORE] * (1 + len(q) + 1) + a + [eot]
         if len(ids) > block + 1:
             skipped += 1
             continue
@@ -142,8 +154,8 @@ def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None):
         X.append(np.array(x + [eot] * pad, dtype=np.int32))
         Y.append(np.array(y + [IGNORE] * pad, dtype=np.int32))
     if verbose:
-        print("  {:,}개 사용 / {:,}개 제외 (block {} 초과) · 다중 턴 {:,}개".format(
-            len(X), skipped, block, n_multi))
+        print("  {:,}개 사용 / {:,}개 제외 (block {} 초과) · 다중 턴 {:,}개 · 도구 {:,}개".format(
+            len(X), skipped, block, n_multi, n_tool))
     return (np.stack(X), np.stack(Y)) if pad_to else (X, Y)
 
 
@@ -242,9 +254,21 @@ def main():
     p.add_argument('--resume', action='store_true')
     p.add_argument('--progress', default='auto',
                    choices=['auto', 'bar', 'plain', 'off'])
+    p.add_argument('--device', default='auto', choices=['auto', 'cuda', 'mps', 'cpu'])
+    p.add_argument('--amp', default='auto', choices=['auto', 'on', 'off'],
+                   help='fp16 autocast + GradScaler. auto = CUDA에서만 (train_gpt.py와 동일)')
     a = p.parse_args()
 
-    device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+    if a.device == 'auto':
+        device = ('cuda' if torch.cuda.is_available() else
+                  'mps' if torch.backends.mps.is_available() else 'cpu')
+    else:
+        device = a.device
+    use_amp = (a.amp == 'on') or (a.amp == 'auto' and device == 'cuda')
+    scaler = torch.amp.GradScaler('cuda') if use_amp else None
+    if device == 'cuda':
+        torch.backends.cuda.matmul.allow_tf32 = True
+        print("CUDA: {} · AMP {}".format(torch.cuda.get_device_name(0), 'fp16' if use_amp else 'off'))
     OUT = 'runs/{}'.format(a.run)
     os.makedirs(OUT, exist_ok=True)
 
@@ -283,6 +307,29 @@ def main():
         print("  vocab {:,} -> {:,}  ({}={}, {}={})".format(
             uid, len(tok.vocab), USER, uid, ASSIST, aid))
 
+    # ── 확장 ①-b: 도구 토큰 (데이터에 kind=tool이 있을 때만). <|tool|> <|result|> <|end|>
+    #    <|user|>·<|assistant|>와 같은 규칙 — 뒤에 붙이고, 이미 있으면 재사용.
+    special = {'user': uid, 'assistant': aid, 'eot': tok.eot_id}
+    has_tool_data = any(json.loads(l).get('kind') == 'tool'
+                        for path in a.data for l in open(path, encoding='utf-8') if l.strip())
+    if has_tool_data:
+        sp = ck.get('special') or {}
+        if 'tool' in sp:
+            special.update(tool=sp['tool'], result=sp['result'], end=sp['end'])
+            need = max(special.values()) + 1 - len(tok.vocab)
+            if need > 0:
+                tok.vocab = list(tok.vocab) + [TOOL, RESULT, END][:need]
+                tok.stoi = {t: i for i, t in enumerate(tok.vocab)}
+            print("  기존 도구 토큰 재사용 (tool={}, result={}, end={})".format(sp['tool'], sp['result'], sp['end']))
+        else:
+            base_id = len(tok.vocab)
+            special.update(tool=base_id, result=base_id + 1, end=base_id + 2)
+            tok.vocab = list(tok.vocab) + [TOOL, RESULT, END]
+            tok.stoi = {t: i for i, t in enumerate(tok.vocab)}
+            model = grow_vocab(model, 3)
+            print("  도구 토큰 추가: vocab {:,} -> {:,}  ({}={}, {}={}, {}={})".format(
+                base_id, len(tok.vocab), TOOL, base_id, RESULT, base_id + 1, END, base_id + 2))
+
     # ── 확장 ②: 위치
     old_T = ck['cfg']['block_size']
     if a.block_size > old_T:
@@ -314,9 +361,9 @@ def main():
             {k: "{:.2f}%".format(v / len(pairs) * 100) for k, v in c.most_common()}))
     val_pairs, train_pairs = pairs[:a.n_val], pairs[a.n_val:]
     Xtr, Ytr = build(train_pairs, tok, uid, aid, tok.eot_id, a.block_size,
-                     pad_to=None if a.bucket else a.block_size)
+                     pad_to=None if a.bucket else a.block_size, special=special)
     Xva, Yva = build(val_pairs, tok, uid, aid, tok.eot_id, a.block_size,
-                     pad_to=a.block_size, verbose=False)   # val은 늘 고정 — 값 비교용
+                     pad_to=a.block_size, verbose=False, special=special)   # val은 늘 고정 — 값 비교용
     batcher = None
     if a.bucket:
         batcher = PoolBatcher(Xtr, Ytr, a.batch_size, tok.eot_id,
@@ -363,8 +410,9 @@ def main():
                 torch.from_numpy(Y[ix].astype(np.int64)).to(device))
 
     def loss_on(xb, yb):
-        logits, _ = model(xb)
-        return F.cross_entropy(logits.view(-1, logits.size(-1)),
+        with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=use_amp):
+            logits, _ = model(xb)
+        return F.cross_entropy(logits.float().view(-1, logits.size(-1)),
                                yb.view(-1), ignore_index=IGNORE)
 
     decay = [q for n, q in model.named_parameters() if q.dim() >= 2 and 'tok_emb' not in n]
@@ -422,7 +470,7 @@ def main():
 
     base = dict(cfg=cfg, chars_per_token=cpt,
                 tokenizer={'kind': 'bpe', 'merges': tok.merges, 'vocab': tok.vocab},
-                special={'user': uid, 'assistant': aid, 'eot': tok.eot_id})
+                special=special)
     hist, t0, ema = [], time.time(), None
     bar = Progress(max_iters, mode=a.progress)
     logf = open('{}/train.log'.format(OUT), 'a', encoding='utf-8')
@@ -465,10 +513,18 @@ def main():
         for _ in range(a.grad_accum):
             xb, yb = get_batch('train')
             loss = loss_on(xb, yb)
-            (loss / a.grad_accum).backward()
+            if use_amp:
+                scaler.scale(loss / a.grad_accum).backward()
+            else:
+                (loss / a.grad_accum).backward()
             tot += loss.detach() / a.grad_accum
+        if use_amp:
+            scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        if use_amp:
+            scaler.step(opt); scaler.update()
+        else:
+            opt.step()
         tot = tot.item()
         ema = tot if ema is None else 0.98 * ema + 0.02 * tot
         # MPS 캐싱 할당자는 텐서 모양이 바뀔 때마다 블록을 새로 잡고 옛것을 잘 재활용
