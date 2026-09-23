@@ -1,0 +1,48 @@
+{
+ "ckpt": "runs/26_sft-tool-forced_75M/best.pt",
+ "route": "router",
+ "stat": {
+  "calc": {
+   "n": 60,
+   "route": 7,
+   "expr": 60,
+   "read": 60,
+   "e2e": 7
+  },
+  "clock": {
+   "n": 40,
+   "route": 29,
+   "expr": 0,
+   "read": 34,
+   "e2e": 12
+  },
+  "none": {
+   "n": 10,
+   "route": 5,
+   "expr": 0,
+   "read": 0,
+   "e2e": 0
+  },
+  "calc-말1단계": {
+   "n": 40,
+   "route": 0,
+   "expr": 36,
+   "read": 40,
+   "e2e": 0
+  },
+  "calc-말2단계": {
+   "n": 20,
+   "route": 0,
+   "expr": 20,
+   "read": 20,
+   "e2e": 0
+  },
+  "search": {
+   "n": 100,
+   "route": 97,
+   "expr": 0,
+   "read": 24,
+   "e2e": 18
+  }
+ }
+}

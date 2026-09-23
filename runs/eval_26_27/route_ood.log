@@ -1,0 +1,83 @@
+
+== router (하네스 임시 라우터)
+전체 56.8% (42/74)
+  plain  47.9% (23/48)
+  tricky 73.1% (19/26)
+  정답\예측     calc   clock  search    none       ?
+  calc            0       0      17       3       0
+  clock           0       3       2       7       0
+  search          0       0      21       1       0
+  none            0       0       2      18       0
+    ✗ [calc→search] 스물셋 곱하기 열둘은?
+    ✗ [calc→search] 3만 5천 원에서 만 2천 원을 빼면 얼마 남지?
+    ✗ [calc→search] 1인당 7천원씩 여섯 명이면 총 얼마야
+    ✗ [calc→search] 4만원에 팁 15% 붙이면 얼마 내야 돼?
+    ✗ [calc→search] 72를 8로 나누면 몇이야
+    ✗ [calc→search] 시속 90km로 두 시간 반 달리면 몇 킬로 가?
+    ✗ [calc→search] 반지름이 3인 원의 넓이는 대략 얼마야? 원주율은 3.14로
+    ✗ [calc→none] 128의 절반의 절반은?
+    ✗ [calc→search] 월급 280만원에서 월세 65만원 내면 얼마 남아
+    ✗ [calc→none] 1.5 곱하기 4.2 해줘
+    ✗ [calc→search] 한 판에 8조각 피자 세 판이면 몇 조각이야?
+    ✗ [calc→search] 2의 10제곱이 얼마더라
+    ✗ [calc→search] 천 원짜리 과자 열두 개 사면?
+    ✗ [calc→search] 이번 달 전기세 4만 3천 원을 셋이 나누면 한 명당?
+    ✗ [calc→search] 오백에 삼백 더하고 이백 빼면?
+    ✗ [calc→none] 시험 점수 85, 90, 78점 평균 내줘
+    ✗ [calc→search] 1년이 52주면 3년은 몇 주야?
+    ✗ [calc→search] 하루 24시간이면 일주일은 몇 시간이야
+    ✗ [calc→search] 90분은 몇 시간 몇 분이야? 계산해 줘
+    ✗ [calc→search] 오늘 3시간 공부했고 어제 2시간 반 했으면 총 몇 시간이야
+    ✗ [clock→none] 지금 오전이야 오후야?
+    ✗ [clock→none] 날짜 좀 알려줄래
+    ✗ [clock→search] 오늘이 무슨 날이더라, 며칠?
+    ✗ [clock→none] 이번 해가 몇 년도지?
+    ✗ [clock→none] 요일이 뭐였지 오늘
+    ✗ [clock→none] 지금 몇 월이야?
+    ✗ [clock→search] 오늘 주말이야 평일이야?
+    ✗ [clock→none] 지금 늦은 밤이야?
+    ✗ [clock→none] 시계 좀 봐줘
+    ✗ [search→none] 조선을 세운 왕은?
+    ✗ [none→search] 3시에 친구 만나기로 했는데 뭐 입을까
+    ✗ [none→search] 주말에 뭐 하면 좋을까
+
+== self (27_sft-tool-auto_75M)
+전체 58.1% (43/74)
+  plain  56.2% (27/48)
+  tricky 61.5% (16/26)
+  정답\예측     calc   clock  search    none       ?
+  calc           15       0       2       3       0
+  clock           0       9       0       2       1
+  search          0       0       0      22       0
+  none            0       1       0      19       0
+    ✗ [calc→none] 스물셋 곱하기 열둘은?
+    ✗ [calc→none] 반지름이 3인 원의 넓이는 대략 얼마야? 원주율은 3.14로
+    ✗ [calc→none] 천 원짜리 과자 열두 개 사면?
+    ✗ [calc→search] 이번 달 전기세 4만 3천 원을 셋이 나누면 한 명당?
+    ✗ [calc→search] 시험 점수 85, 90, 78점 평균 내줘
+    ✗ [clock→none] 날짜 좀 알려줄래
+    ✗ [clock→?] 오늘 날짜랑 요일 둘 다
+    ✗ [clock→none] 시계 좀 봐줘
+    ✗ [search→none] 태양계에서 가장 큰 행성은?
+    ✗ [search→none] 이순신 장군이 크게 이긴 해전 이름이 뭐야
+    ✗ [search→none] DNA 이중나선 구조를 밝힌 사람은?
+    ✗ [search→none] 임진왜란은 몇 년에 일어났어?
+    ✗ [search→none] 블랙홀이 뭐야
+    ✗ [search→none] 훈민정음은 언제 반포됐어?
+    ✗ [search→none] 에펠탑은 어느 나라에 있어
+    ✗ [search→none] 광합성에 필요한 것들은 뭐야?
+    ✗ [search→none] 피타고라스 정리가 뭔지 설명해줘
+    ✗ [search→none] 상대성이론은 누가 만들었어?
+    ✗ [search→none] 대한민국의 수도는 어디야
+    ✗ [search→none] 세종대왕의 아버지는 누구야
+    ✗ [search→none] 빛의 속도는 초속 몇 km야?
+    ✗ [search→none] 한국전쟁은 몇 년에 끝났어
+    ✗ [search→none] 물의 끓는점은 몇 도야?
+    ✗ [search→none] 나폴레옹은 어느 나라 사람이야
+    ✗ [search→none] 백두산 높이는 몇 미터야?
+    ✗ [search→none] 조선을 세운 왕은?
+    ✗ [search→none] 지구에서 달까지 거리는 얼마나 돼?
+    ✗ [search→none] 모차르트의 대표곡 알려줘
+    ✗ [search→none] 그리니치 표준시가 뭐야
+    ✗ [search→none] 윤년은 몇 년마다 와?
+    ✗ [none→clock] 오늘 너무 피곤하다
