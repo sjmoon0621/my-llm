@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title">
+  <title id="title">my-llm harness terminal prompt icon</title>
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="#171A1E" stroke="#30363D" stroke-width="12"/>
+  <path d="M 320 348 L 484 512 L 320 676" fill="none" stroke="#EEEAE3" stroke-width="78" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="554" y="622" width="178" height="44" rx="22" fill="#6E9FCB"/>
+</svg>

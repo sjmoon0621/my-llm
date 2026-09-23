@@ -2,13 +2,13 @@
 
 serve.py의 generate()를 하네스용으로 다시 쓴 것. 달라진 점:
   - KV 캐시 사용 (model_v2.generate와 같은 방식). 22M이라도 500토큰이면 캐시 없이는 135,460 토큰-순전파.
-  - `allow`: 이 스텝에 뽑을 수 있는 토큰 집합. 문법 제약 디코딩의 최소 단위 —
-    `<|tool|>` 뒤에는 도구 이름 토큰만, 같은 식으로 형식 오류를 구조적으로 막는다.
+  - `allow`: 호출 전체에 허용할 토큰 집합을 제한하는 최소 훅. 단계별 문법 상태 머신은 아직 없다.
   - 토큰을 하나씩 yield 한다 (CLI에서 흘려 보여주기 위해).
 
 페널티는 **생성한 토큰만** 깎는다. 프롬프트(지문)까지 깎으면 지문의 답을 못 베껴 와서 RAG가 죽는다
 (run24 실측, serve.py 주석). CTRL 방식: 음수 logit은 곱하고 양수는 나눈다.
 """
+import codecs
 import os
 
 import torch
@@ -19,18 +19,41 @@ from bpe import BPE
 from model_v2 import GPTv2
 
 
+class GenerationCancelled(Exception):
+    pass
+
+
 class LM:
     def __init__(self, ckpt, device='cpu'):
         dev = device if (device == 'cpu' or torch.backends.mps.is_available()) else 'cpu'
         ck = torch.load(ckpt, map_location=dev, weights_only=False)
-        meta = ck['tokenizer']
-        assert meta['kind'] == 'bpe' and ck['cfg'].get('arch') == 'v2', '하네스는 v2 + BPE 체크포인트만'
+        if not isinstance(ck, dict) or not isinstance(ck.get('cfg'), dict) or not isinstance(ck.get('tokenizer'), dict):
+            raise ValueError('체크포인트 metadata가 없다')
+        meta, cfg = ck['tokenizer'], ck['cfg']
+        if meta.get('kind') != 'bpe' or cfg.get('arch') != 'v2':
+            raise ValueError('하네스는 arch v2 + BPE 체크포인트만 지원한다')
+        for key in ('n_layer', 'n_embd', 'n_head', 'block_size', 'vocab_size'):
+            if not isinstance(cfg.get(key), int) or cfg[key] <= 0:
+                raise ValueError('잘못된 모델 설정: ' + key)
+        if not isinstance(meta.get('vocab'), list) or not isinstance(meta.get('merges'), list):
+            raise ValueError('잘못된 BPE tokenizer metadata')
+        if len(meta['vocab']) != cfg['vocab_size']:
+            raise ValueError('tokenizer/model vocab 크기가 다르다')
+        special = ck.get('special') or {}
+        for key in ('user', 'assistant', 'eot'):
+            value = special.get(key)
+            if not isinstance(value, int) or not 0 <= value < cfg['vocab_size']:
+                raise ValueError('필수 특수 토큰이 없거나 범위를 벗어났다: ' + key)
+        if len({special['user'], special['assistant'], special['eot']}) != 3:
+            raise ValueError('user/assistant/eot 토큰 ID가 겹친다')
+        if not isinstance(ck.get('model'), dict):
+            raise ValueError('모델 state_dict가 없다')
         self.tok = BPE([tuple(m) for m in meta['merges']], list(meta['vocab']))
-        self.model = GPTv2(ck['cfg'], drop=0.0).to(dev)
+        self.model = GPTv2(cfg, drop=0.0).to(dev)
         self.model.load_state_dict(ck['model']); self.model.eval()
-        self.dev, self.cfg, self.ckpt = dev, ck['cfg'], ckpt
-        self.block = ck['cfg']['block_size']
-        self.special = ck.get('special') or {}       # user · assistant · eot (· tool · result · end: 도구 SFT 후)
+        self.dev, self.cfg, self.ckpt = dev, cfg, ckpt
+        self.block = cfg['block_size']
+        self.special = special
         self.ban = self.tok.unk_ids
         self.n_params = sum(p.numel() for p in self.model.parameters())
         self.name = os.path.basename(os.path.dirname(os.path.abspath(ckpt)))
@@ -52,16 +75,21 @@ class LM:
         return ids + [sp['assistant']]
 
     @torch.no_grad()
-    def generate(self, ids, n=300, temp=0.7, top_k=50, rep=1.2, stop=None, allow=None):
-        """ids(프롬프트)에 이어 최대 n토큰. 토큰 id를 하나씩 yield. stop 토큰을 뽑으면 그것까지 내고 끝.
+    def generate(self, ids, n=300, temp=0.7, top_k=50, rep=1.2, stop=None, allow=None,
+                 cancel_event=None):
+        """ids(프롬프트)에 이어 최대 n토큰. 토큰 id를 하나씩 yield. stop 토큰은 내보내지 않는다.
 
         allow: 이 호출 동안 허용할 토큰 id 집합 (None이면 전부). 문법 제약용.
         """
         m = self.model
         # <|user|>도 정지 토큰: 단일 턴만 배운 모델이 답 끝에 다음 user 턴을 이어 쓴다 (memory: multi-turn-sft-needed)
         stop = set(stop or [self.special.get('eot', 1), self.special.get('user', -1)])
-        if len(ids) > self.block - 1:
-            ids = ids[-(self.block - 1):]           # 문맥 초과 시 앞을 버린다 — 예산 관리는 loop.py 몫
+        if not ids:
+            raise ValueError('프롬프트가 비었다')
+        if len(ids) + n > self.block:
+            raise ValueError('문맥 초과: 프롬프트 {} + 생성 {} > {}'.format(len(ids), n, self.block))
+        if cancel_event is not None and cancel_event.is_set():
+            raise GenerationCancelled()
         idx = torch.tensor([ids], device=self.dev)
         caches, cur, pos = m.empty_cache(), idx, 0
         gen = []
@@ -70,9 +98,8 @@ class LM:
             allow_mask = torch.full((self.cfg['vocab_size'],), float('-inf'), device=self.dev)
             allow_mask[list(allow)] = 0
         for _ in range(n):
-            if pos + cur.shape[1] > self.block:     # 캐시가 문맥을 넘으면 버리고 재시작
-                keep = idx[:, -(self.block // 2):]
-                caches, cur, pos = m.empty_cache(), keep, 0
+            if cancel_event is not None and cancel_event.is_set():
+                raise GenerationCancelled()
             logits, caches = m(cur, caches=caches, pos=pos)
             pos += cur.shape[1]
             lg = logits[0, -1, :].float()
@@ -87,34 +114,44 @@ class LM:
                 v, _ = torch.topk(lg, min(top_k, lg.numel()))
                 lg[lg < v[-1]] = float('-inf')
             nx = int(torch.multinomial(F.softmax(lg, -1), 1))
+            if cancel_event is not None and cancel_event.is_set():
+                raise GenerationCancelled()
+            if nx in stop:
+                break
             gen.append(nx)
             cur = torch.tensor([[nx]], device=self.dev)
             idx = torch.cat((idx, cur), 1)
             yield nx
-            if nx in stop:
-                break
 
     def decode(self, ids):
         return self.tok.decode(ids).replace('<|endoftext|>', '')
 
 
 class Streamer:
-    """토큰 → 화면에 찍을 글자 델타. 바이트 폴백 토큰이 반쯤 온 상태(U+FFFD)를 찍지 않도록
-    `hold`토큰 뒤에서 따라간다. CLI·웹이 같이 쓴다."""
-    def __init__(self, lm, hold=3):
-        self.lm, self.hold, self.ids, self.printed = lm, hold, [], ''
+    """토큰 → 화면 델타. 연속 바이트 폴백은 증분 UTF-8 디코더로 완성된 문자만 낸다."""
+    def __init__(self, lm):
+        self.lm, self.ids = lm, []
+        self._decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        self._in_bytes = False
+
+    def _flush_bytes(self, final=True):
+        if not self._in_bytes:
+            return ''
+        text = self._decoder.decode(b'', final=final)
+        if final:
+            self._decoder.reset()
+            self._in_bytes = False
+        return text
 
     def feed(self, t):
         self.ids.append(t)
-        if len(self.ids) <= self.hold:
-            return ''
-        text = self.lm.decode(self.ids[:-self.hold])
-        d = text[len(self.printed):] if len(text) > len(self.printed) else ''
-        self.printed = text if d else self.printed
-        return d
+        tok = self.lm.tok
+        value = tok.vocab[t] if 0 <= t < len(tok.vocab) else None
+        byte = tok._byte_val.get(value) if value is not None and tok.byte_fallback else None
+        if byte is not None:
+            self._in_bytes = True
+            return self._decoder.decode(bytes([byte]), final=False)
+        return self._flush_bytes() + self.lm.decode([t])
 
     def finish(self):
-        full = self.lm.decode(self.ids)
-        d = full[len(self.printed):]
-        self.printed = full
-        return d
+        return self._flush_bytes()

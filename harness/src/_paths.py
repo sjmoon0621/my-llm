@@ -15,14 +15,15 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))   # 
 SRC = os.path.join(ROOT, 'src')
 HDATA = os.path.join(ROOT, 'harness', 'data')
 APP_NAME = 'my-llm-harness'
-SUPPORT = os.path.expanduser('~/Library/Application Support/' + APP_NAME)
+SUPPORT = os.path.abspath(os.path.expanduser(
+    os.environ.get('MY_LLM_HARNESS_HOME', '~/Library/Application Support/' + APP_NAME)))
 BUNDLE = getattr(sys, '_MEIPASS', os.path.join(ROOT, 'harness'))              # index.html이 있는 곳
 if not FROZEN and SRC not in sys.path:
     sys.path.insert(0, SRC)
 
 
 def config():
-    """{models_dir, index_dir}. config.json > 리포 경로(개발 중이고 존재하면) > Application Support."""
+    """기본 외부 경로. 런타임 변경값은 SQLite settings가 이 값을 덮는다."""
     cfg = {}
     p = os.path.join(SUPPORT, 'config.json')
     if os.path.exists(p):
@@ -31,7 +32,9 @@ def config():
         except ValueError:
             pass
     dev_models, dev_index = os.path.join(ROOT, 'runs'), os.path.join(HDATA, 'wiki_ko')
-    use_dev = not FROZEN and os.path.isdir(dev_models)
+    use_dev = not FROZEN and 'MY_LLM_HARNESS_HOME' not in os.environ and os.path.isdir(dev_models)
     return dict(models_dir=cfg.get('models_dir') or (dev_models if use_dev else os.path.join(SUPPORT, 'models')),
                 index_dir=cfg.get('index_dir') or (dev_index if use_dev else os.path.join(SUPPORT, 'index')),
+                data_dir=cfg.get('data_dir') or SUPPORT,
+                db_path=cfg.get('db_path') or os.path.join(cfg.get('data_dir') or SUPPORT, 'harness.sqlite3'),
                 config_path=p)

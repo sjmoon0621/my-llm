@@ -1,167 +1,459 @@
-"""로컬 웹 UI 서버 — 하네스 앱 2단계.   (CLI → **웹 UI** → .app)
-
-    .venv/bin/python harness/src/server.py            → http://localhost:8765
-    .venv/bin/python harness/src/server.py --device mps --port 9000
-
-표준 라이브러리 http.server만 쓴다 (serve.py와 같은 원칙). 화면은 harness/app/index.html 한 장.
-    GET  /            페이지 (모델이 아직 없으면 준비 화면)
-    GET  /api/state   모델·도구·샘플링 상태 + 체크포인트 목록  (준비 전엔 {ready:false, ...})
-    POST /api/chat    {msg} → SSE 스트림: tool · prompt · delta · done
-    POST /api/cmd     {line} → `/` 명령 (commands.py, CLI와 동일)
-    POST /api/reload  모델·색인을 다시 찾는다 (준비 화면의 버튼)
-세션은 하나(개인용). 생성은 락으로 직렬화. 모델 로드는 별도 스레드 — 창을 먼저 띄우고 기다리게.
-"""
+"""로컬 웹 UI 서버 — SQLite 영구 저장, SSE 생성, 취소, 비동기 모델 관리."""
 import argparse
 import json
 import os
+import select
+import socket
 import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
-import _paths                                    # noqa: F401
+import _paths
 import commands
-from gen import LM, Streamer
+from gen import GenerationCancelled, LM, Streamer
 from loop import Session
+from store import Store
 
 APP = os.path.join(_paths.BUNDLE, 'app', 'index.html')
-S = dict(lm=None, sess=None, lock=threading.Lock(), status='시작 중', device='cpu', ckpt=None)
-
-SETUP = """<!doctype html><meta charset="utf-8"><title>my-llm harness</title>
-<style>body{{font:15px/1.7 -apple-system,"Apple SD Gothic Neo",sans-serif;max-width:640px;margin:60px auto;padding:0 20px;color:#222}}
-code{{background:#eee;padding:1px 5px;border-radius:4px}} .s{{color:#666}} button{{padding:8px 16px}}</style>
-<h2>my-llm harness</h2><p class=s>{status}</p>
-<p>모델 폴더: <code>{models_dir}</code> — {n_models}개<br>색인 폴더: <code>{index_dir}</code> — {index}</p>
-<p class=s>모델은 <code>models/&lt;이름&gt;/best.pt</code> 또는 <code>models/이름.pt</code>. 색인은 리포에서
-<code>harness/src/index.py</code>로 만든 <code>wiki_ko/</code> 폴더를 통째로. 경로를 바꾸려면 <code>{config_path}</code>.</p>
-<button onclick="fetch('/api/reload',{{method:'POST'}}).then(()=>location.reload())">다시 확인</button>
-<script>if({auto}) setTimeout(()=>location.reload(), 1500);</script>"""
+DEFAULTS = dict(rag_min=25.0, rag_k=1, keep_turns=0, temp=0.7, n=300, rep=1.2,
+                tools={'calc': True, 'clock': True, 'search': True}, default_ckpt=None)
+S = dict(lm=None, sess=None, store=None, cfg=None, status='시작 중', load_error=None, loading=False,
+         device='cpu', generation_lock=threading.Lock(), state_lock=threading.RLock(),
+         load_lock=threading.Lock(), load_thread=None, tasks={}, tasks_lock=threading.Lock(), stopping=False)
 
 
-def load(ckpt=None):
-    """모델 + 색인. 실패하면 status에 이유를 남기고 lm=None."""
-    from tools import Search
+def initialize(db_path=None):
+    if S['store'] is not None:
+        return
     cfg = _paths.config()
-    try:
-        ckpt = ckpt or S['ckpt'] or (commands.models() or [None])[-1]
-        if not ckpt:
-            S['status'] = '모델이 없다'; S['lm'] = None; return
-        S['status'] = '모델 로드 중: ' + os.path.basename(os.path.dirname(ckpt))
-        lm = LM(ckpt, S['device'])
+    if db_path:
+        cfg['db_path'] = db_path
+    defaults = dict(DEFAULTS, models_dir=cfg['models_dir'], index_dir=cfg['index_dir'])
+    S['cfg'], S['store'] = cfg, Store(cfg['db_path'], defaults)
+
+
+def _settings():
+    return S['store'].settings()
+
+
+def _apply_settings(sess):
+    settings = _settings()
+    sess.rag_min = float(settings.get('rag_min', DEFAULTS['rag_min']))
+    sess.rag_k = int(settings.get('rag_k', DEFAULTS['rag_k']))
+    sess.keep_turns = int(settings.get('keep_turns', 0))
+    wanted_n = int(settings.get('n', 300))
+    actual_n = min(wanted_n, sess.lm.block - 2)
+    sess.gen.update(n=actual_n,
+                    temp=float(settings.get('temp', 0.7)), rep=float(settings.get('rep', 1.2)))
+    if actual_n != wanted_n:
+        S['store'].set_settings({'n': actual_n})
+    wanted = settings.get('tools') or DEFAULTS['tools']
+    for name in sess.tools:
+        sess.tools[name] = bool(wanted.get(name, sess.tools[name])) and (name != 'search' or sess.search is not None)
+
+
+def _persist_session(sess):
+    S['store'].set_settings(dict(rag_min=sess.rag_min, rag_k=sess.rag_k,
+                                  keep_turns=sess.keep_turns, temp=sess.gen['temp'],
+                                  n=sess.gen['n'], rep=sess.gen['rep'], tools=dict(sess.tools)))
+
+
+def state():
+    initialize()
+    settings = _settings()
+    models_dir = settings.get('models_dir') or S['cfg']['models_dir']
+    with S['state_lock']:
+        lm, sess = S['lm'], S['sess']
+        common = dict(ready=lm is not None, status=S['status'], loading=S['loading'],
+                      load_error=S['load_error'], models=commands.models(models_dir),
+                      models_dir=models_dir, index_dir=settings.get('index_dir') or S['cfg']['index_dir'],
+                      default_ckpt=settings.get('default_ckpt'), commands=commands.PALETTE_COMMANDS, mode='forced')
+        if lm is None:
+            return dict(common, model=None, ckpt=None, block=None,
+                        tools=settings.get('tools') or DEFAULTS['tools'],
+                        rag_min=settings.get('rag_min', 25.0), rag_k=settings.get('rag_k', 1),
+                        keep_turns=settings.get('keep_turns', 0), temp=settings.get('temp', 0.7),
+                        n=settings.get('n', 300), rep=settings.get('rep', 1.2), top_k=50)
+        return dict(commands.state(sess, lm, models_dir), **common)
+
+
+def _load_worker(ckpt, set_default=False):
+    from tools import Search
+    with S['load_lock']:
+        with S['state_lock']:
+            S['loading'], S['load_error'] = True, None
+            S['status'] = '모델 로드 중: ' + os.path.basename(os.path.dirname(ckpt) or ckpt)
         try:
-            search = Search(cfg['index_dir'])
-        except FileNotFoundError as e:
-            search, S['status'] = None, str(e)
-        S['sess'] = Session(lm, search); S['lm'] = lm; S['ckpt'] = ckpt
-        S['status'] = '준비됨' if search else S['status'] + ' — search 없이 시작'
-    except Exception as e:
-        S['status'] = '로드 실패: {}'.format(e); S['lm'] = None
+            candidate = LM(ckpt, S['device'])
+            index_dir = _settings().get('index_dir') or S['cfg']['index_dir']
+            try:
+                search = Search(index_dir); search_note = None
+            except FileNotFoundError as e:
+                search, search_note = None, str(e)
+            candidate_session = Session(candidate, search)
+            if S['stopping']:
+                return
+            with S['generation_lock']:
+                with S['state_lock']:
+                    # 로드 중 바뀐 설정까지 새 세션에 적용한 뒤 한 번에 교체한다.
+                    _apply_settings(candidate_session)
+                    S['lm'], S['sess'] = candidate, candidate_session
+                    S['status'] = '준비됨' if search_note is None else '준비됨 · search 없음'
+                    S['load_error'] = None
+            if set_default:
+                S['store'].set_settings({'default_ckpt': os.path.abspath(ckpt)})
+        except Exception as e:
+            with S['state_lock']:
+                S['load_error'] = str(e)
+                S['status'] = '모델 로드 실패' + (' · 기존 모델 유지' if S['lm'] is not None else '')
+        finally:
+            with S['state_lock']:
+                S['loading'] = False
 
 
-def sse(ev):
-    return ('data: ' + json.dumps(ev, ensure_ascii=False) + '\n\n').encode('utf-8')
+def load_async(ckpt=None, set_default=False):
+    initialize()
+    settings = _settings()
+    models_dir = settings.get('models_dir') or S['cfg']['models_dir']
+    ckpt = ckpt or settings.get('default_ckpt') or (commands.models(models_dir) or [None])[-1]
+    if not ckpt:
+        with S['state_lock']:
+            S['status'], S['load_error'], S['loading'] = '모델을 선택해 주세요', None, False
+        return False
+    ckpt = os.path.abspath(os.path.expanduser(str(ckpt)))
+    if not os.path.isfile(ckpt):
+        raise ValueError('모델 파일이 없다: ' + ckpt)
+    with S['state_lock']:
+        if S['loading']:
+            raise RuntimeError('이미 모델을 불러오는 중이다')
+        S['loading'] = True
+    thread = threading.Thread(target=_load_worker, args=(ckpt, set_default), daemon=True)
+    S['load_thread'] = thread; thread.start()
+    return True
+
+
+def sse(event):
+    return ('data: ' + json.dumps(event, ensure_ascii=False) + '\n\n').encode('utf-8')
+
+
+def _task(request_id):
+    with S['tasks_lock']:
+        return S['tasks'].get(str(request_id))
+
+
+def cancel(request_id):
+    task = _task(request_id)
+    if task:
+        task['event'].set(); S['store'].mark_cancelling(str(request_id)); return 'cancelling'
+    return S['store'].request_status(str(request_id))
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 class H(BaseHTTPRequestHandler):
-    def _send(self, b, ctype, code=200):
+    def _send(self, body, ctype, code=200):
         self.send_response(code); self.send_header('Content-Type', ctype)
-        self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+        self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
 
     def _json(self, obj, code=200):
-        self._send(json.dumps(obj, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8', code)
+        self._send(json.dumps(obj, ensure_ascii=False).encode(), 'application/json; charset=utf-8', code)
 
     def _body(self):
         n = int(self.headers.get('Content-Length') or 0)
-        return json.loads(self.rfile.read(n) or b'{}')
+        if not 0 <= n <= 8 * 1024 * 1024: raise ValueError('요청 본문이 너무 크다')
+        obj = json.loads(self.rfile.read(n) or b'{}')
+        if not isinstance(obj, dict): raise ValueError('JSON 객체가 필요하다')
+        return obj
+
+    def _post_body(self):
+        try: return self._body()
+        except (ValueError, json.JSONDecodeError) as e:
+            self._json({'error': '잘못된 요청: ' + str(e)}, 400); return None
 
     def do_GET(self):
-        if self.path == '/':
-            if S['lm'] is None:
-                cfg = _paths.config()
-                page = SETUP.format(status=S['status'], n_models=len(commands.models()),
-                                    index='있음' if os.path.exists(os.path.join(cfg['index_dir'], 'bm25_terms.json')) else '없음',
-                                    auto='true' if '중' in S['status'] else 'false', **cfg)
-                self._send(page.encode('utf-8'), 'text/html; charset=utf-8'); return
-            self._send(open(APP, 'rb').read(), 'text/html; charset=utf-8')   # 매번 읽는다 — 화면 수정 후 새로고침만
-        elif self.path == '/api/state':
-            if S['lm'] is None:
-                self._json(dict(ready=False, status=S['status'], **_paths.config())); return
-            self._json(dict(commands.state(S['sess'], S['lm']), ready=True, models=commands.models()))
-        else:
-            self._json({'error': 'not found'}, 404)
+        parsed = urlparse(self.path)
+        if parsed.path == '/': self._send(open(APP, 'rb').read(), 'text/html; charset=utf-8'); return
+        if parsed.path == '/api/state': self._json(state()); return
+        if parsed.path == '/api/conversations': self._json({'conversations': S['store'].list_conversations()}); return
+        if parsed.path == '/api/conversation':
+            cid = (parse_qs(parsed.query).get('id') or [''])[0]; conv = S['store'].conversation(cid)
+            self._json({'conversation': conv}, 200 if conv else 404); return
+        self._json({'error': 'not found'}, 404)
 
     def do_POST(self):
-        if self.path == '/api/reload':
-            with S['lock']:
-                load()
-            self._json(dict(status=S['status'], ready=S['lm'] is not None))
-        elif S['lm'] is None:
-            self._json({'error': S['status']}, 503)
-        elif self.path == '/api/cmd':
-            line = self._body().get('line', '').strip()
-            try:
-                with S['lock']:
-                    S['lm'], msg = commands.apply(line, S['sess'], S['lm'])
-                    S['ckpt'] = S['lm'].ckpt
-            except EOFError:
-                msg = '(웹에서는 /quit이 없다 — 창을 닫으면 된다)'
-            except Exception as e:                   # 잘못된 인자 등
-                msg = '오류: {}'.format(e)
-            self._json(dict(message=msg, state=commands.state(S['sess'], S['lm'])))
-        elif self.path == '/api/chat':
-            msg = self._body().get('msg', '').strip()
-            self.send_response(200); self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
-            self.send_header('Cache-Control', 'no-cache'); self.end_headers()
-            with S['lock']:
-                sess, lm = S['sess'], S['lm']
-                st = Streamer(lm)
-                try:
-                    for ev in sess.step(msg):
-                        if ev[0] == 'tool':
-                            _, name, arg, result = ev
-                            if name == 'search':
-                                result = [dict(title=t, text=x, score=round(s, 1)) for t, x, s in result]
-                            self.wfile.write(sse(dict(type='tool', name=name, arg=arg, result=result)))
-                        elif ev[0] == 'prompt':
-                            self.wfile.write(sse(dict(type='prompt', n=ev[1])))
-                        elif ev[0] == 'token':
-                            d = st.feed(ev[1])
-                            if d:
-                                self.wfile.write(sse(dict(type='delta', text=d))); self.wfile.flush()
-                        elif ev[0] == 'done':
-                            _, text, n, sec = ev
-                            self.wfile.write(sse(dict(type='delta', text=st.finish())))
-                            self.wfile.write(sse(dict(type='done', n=n, sec=round(sec, 2),
-                                                      prompt_tokens=sess.last['prompt_tokens'],
-                                                      ctx=commands.ctx(sess, lm))))
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-        else:
+        body = self._post_body()
+        if body is None: return
+        path = urlparse(self.path).path
+        try:
+            if path == '/api/conversation/new':
+                self._json({'conversation': S['store'].create_conversation(body.get('id'), body.get('title') or '새 대화')}); return
+            if path == '/api/conversation/rename':
+                cid = str(body.get('conversation_id') or ''); S['store'].rename_conversation(cid, body.get('title') or '')
+                self._json({'conversation': S['store'].conversation(cid)}); return
+            if path == '/api/conversation/delete':
+                cid = str(body.get('conversation_id') or '')
+                with S['tasks_lock']:
+                    for task in S['tasks'].values():
+                        if task['conversation_id'] == cid: task['event'].set()
+                    S['store'].delete_conversation(cid)
+                self._json({'ok': True}); return
+            if path == '/api/cancel':
+                rid = str(body.get('request_id') or ''); status = cancel(rid)
+                self._json({'ok': status in ('queued','running','cancelling'), 'status': status or 'not_found'}, 200 if status else 404); return
+            if path == '/api/settings': self._settings(body.get('settings')); self._json({'state': state()}); return
+            if path == '/api/models/config':
+                directory = os.path.abspath(os.path.expanduser(str(body.get('models_dir') or '')))
+                if not os.path.isdir(directory): raise ValueError('모델 폴더가 없다')
+                S['store'].set_settings({'models_dir': directory}); self._json({'state': state()}); return
+            if path == '/api/models/rescan': self._json({'state': state()}); return
+            if path == '/api/models/load':
+                ckpt = body.get('ckpt'); load_async(ckpt, bool(body.get('set_default')))
+                self._json({'accepted': True, 'status': 'loading', 'ckpt': os.path.abspath(os.path.expanduser(str(ckpt)))}, 202); return
+            if path == '/api/import-local': self._json({'imported': S['store'].import_local(body.get('conversations'))}); return
+            if path == '/api/cmd': self._command(body); return
+            if path == '/api/chat': self._chat(body); return
             self._json({'error': 'not found'}, 404)
+        except (ValueError, KeyError) as e: self._json({'error': str(e)}, 400)
+        except RuntimeError as e: self._json({'error': str(e)}, 409)
+        except Exception as e: self._json({'error': str(e)}, 500)
 
-    def log_message(self, *a):
-        pass
+    def _settings(self, values):
+        if not isinstance(values, dict): raise ValueError('settings 객체가 필요하다')
+        allowed, out = {'rag_min','rag_k','keep_turns','temp','n','rep','tools'}, {}
+        if set(values) - allowed: raise ValueError('알 수 없는 설정이 있다')
+        lm = S['lm']
+        if 'rag_min' in values: out['rag_min'] = commands._finite(values['rag_min'], 'rag 문턱', 0, 1000000)
+        if 'rag_k' in values: out['rag_k'] = commands._integer(values['rag_k'], '지문 개수', 1, 5)
+        if 'keep_turns' in values: out['keep_turns'] = commands._integer(values['keep_turns'], '이력 턴 수', 0, 100)
+        if 'temp' in values: out['temp'] = commands._finite(values['temp'], 'temperature', .05, 5)
+        if 'n' in values: out['n'] = commands._integer(values['n'], '생성 토큰', 1, (lm.block - 2) if lm else 100000)
+        if 'rep' in values: out['rep'] = commands._finite(values['rep'], '반복 페널티', 1, 5)
+        if 'tools' in values:
+            if not isinstance(values['tools'], dict): raise ValueError('tools 객체가 필요하다')
+            current = (_settings().get('tools') or DEFAULTS['tools']).copy()
+            for key, value in values['tools'].items():
+                if key not in current or not isinstance(value, bool): raise ValueError('잘못된 도구 설정')
+                current[key] = value
+            out['tools'] = current
+        S['store'].set_settings(out)
+        with S['state_lock']:
+            if S['sess'] is not None: _apply_settings(S['sess'])
+
+    def _command(self, body):
+        line, cid = body.get('line'), str(body.get('conversation_id') or '')
+        if not isinstance(line, str) or not line.startswith('/'): raise ValueError('잘못된 명령')
+        if not cid or len(cid) > 200: raise ValueError('대화 ID 형식이 잘못됐다')
+        raw = line[1:].strip()
+        if not raw: raise ValueError('명령이 비었다')
+        cmd, _, arg = raw.partition(' '); arg = arg.strip()
+        S['store'].create_conversation(cid)
+
+        if cmd == 'new':
+            if arg: raise ValueError('/new에는 인자가 없다')
+            conversation = S['store'].create_conversation()
+            self._json({'action': 'new', 'message': '', 'state': state(), 'conversation': conversation})
+            return
+        if cmd == 'resume':
+            if not arg:
+                self._json({'action': 'resume', 'message': '', 'state': state(),
+                            'conversations': S['store'].list_conversations()})
+                return
+            target = S['store'].resolve_conversation(arg)
+            self._json({'action': 'open', 'message': '', 'state': state(),
+                        'conversation': S['store'].conversation(target)})
+            return
+        if cmd == 'rename':
+            if not arg:
+                self._json({'action': 'rename', 'message': '', 'state': state(),
+                            'conversation': S['store'].conversation(cid)})
+                return
+            S['store'].rename_conversation(cid, arg)
+            self._json({'action': 'renamed', 'message': '', 'state': state(),
+                        'conversation': S['store'].conversation(cid)})
+            return
+        if cmd == 'export':
+            parts = arg.split()
+            if len(parts) > 1: raise ValueError('사용법: /export [md|json]')
+            exported = S['store'].export_conversation(cid, parts[0] if parts else 'md')
+            self._json({'action': 'export', 'message': '', 'state': state(), 'export': exported})
+            return
+        if cmd == 'context':
+            if arg: raise ValueError('/context에는 인자가 없다')
+            context = S['store'].last_context(cid)
+            with S['state_lock']:
+                if context is None and S['sess'] is not None and S['sess'].last_for(cid):
+                    context = commands.ctx(S['sess'], S['lm'], cid)
+            context = context or S['store'].last_context(cid) or '아직 완료된 생성 기록이 없다'
+            self._json({'action': 'context', 'message': '', 'state': state(), 'context': context,
+                        'conversation': S['store'].conversation(cid)})
+            return
+        if cmd == 'model':
+            if not arg:
+                self._json({'action': 'model', 'message': '', 'state': state(),
+                            'conversation': S['store'].conversation(cid)})
+                return
+            load_async(arg, True)
+            self._json({'action': 'model-loading', 'message': '모델 로드 시작', 'state': state(),
+                        'conversation': S['store'].conversation(cid)}, 202)
+            return
+        if cmd == 'help' and not arg:
+            message = '\n'.join('/{}{}  {}'.format(name, (' ' + args) if args else '', description)
+                                for name, args, description in commands.PALETTE_COMMANDS)
+            self._json({'action': 'help', 'message': message, 'state': state(),
+                        'conversation': S['store'].conversation(cid)})
+            return
+        if cmd == 'clear' and not arg:
+            # task 등록과 DB 요청 생성을 같은 lock으로 묶어 clear와 선후 관계를 확정한다.
+            with S['tasks_lock']:
+                for task in S['tasks'].values():
+                    if task['conversation_id'] == cid: task['event'].set()
+                S['store'].clear_conversation(cid)
+            with S['state_lock']:
+                if S['sess'] is not None: S['sess'].clear(cid)
+            self._json({'message': '이력 비움', 'state': state(),
+                        'conversation': S['store'].conversation(cid)})
+            return
+        if cmd == 'clear': raise ValueError('/clear에는 인자가 없다')
+        if S['lm'] is None: message = '오류: 모델을 먼저 선택해 주세요'
+        else:
+            try:
+                with S['state_lock']:
+                    _, message = commands.apply(line, S['sess'], S['lm'], cid); _persist_session(S['sess'])
+            except EOFError: message = '웹에서는 /quit을 사용하지 않는다'
+            except Exception as e: message = '오류: ' + str(e)
+        self._json({'message': message, 'state': state(), 'conversation': S['store'].conversation(cid)})
+
+    def _chat(self, body):
+        if S['lm'] is None: self._json({'error': '모델을 먼저 선택해 주세요'}, 503); return
+        msg = body.get('msg')
+        if not isinstance(msg, str) or not msg.strip(): raise ValueError('메시지가 비었다')
+        cid, rid = str(body.get('conversation_id') or ''), str(body.get('request_id') or uuid.uuid4())
+        if not cid or len(cid) > 200 or not rid or len(rid) > 200: raise ValueError('ID 형식이 잘못됐다')
+        task = {'event': threading.Event(), 'done': threading.Event(), 'conversation_id': cid}
+        # clear/delete와 원자적으로 순서를 정해 지운 요청이 뒤늦게 등록되는 일을 막는다.
+        with S['tasks_lock']:
+            if rid in S['tasks']: raise ValueError('이미 사용 중인 request_id다')
+            S['store'].start_request(cid, rid, msg.strip())
+            S['tasks'][rid] = task
+        self.send_response(200); self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache'); self.end_headers()
+        threading.Thread(target=self._watch_disconnect, args=(task,), daemon=True).start()
+        generator, text, persisted_at, last_persist = None, '', 0, time.monotonic()
+        try:
+            self.wfile.write(sse({'type': 'accepted', 'request_id': rid})); self.wfile.flush()
+            acquired = False
+            while not task['event'].is_set():
+                acquired = S['generation_lock'].acquire(timeout=.1)
+                if acquired: break
+            if not acquired: raise GenerationCancelled()
+            try:
+                if task['event'].is_set(): raise GenerationCancelled()
+                with S['state_lock']:
+                    sess, lm = S['sess'], S['lm']
+                    execution = sess.execution_settings()
+                sess.set_history(cid, S['store'].context_turns(cid)); S['store'].set_running(rid)
+                streamer = Streamer(lm); generator = sess.step(msg.strip(), cid, task['event'], execution)
+                for event in generator:
+                    if event[0] == 'tool':
+                        _, name, arg, result = event
+                        if name == 'search': result = [dict(title=t, text=x, score=round(score, 1)) for t, x, score in result]
+                        if name:
+                            S['store'].add_tool(rid, name, arg, result)
+                            self.wfile.write(sse({'type':'tool','name':name,'arg':arg,'result':result}))
+                    elif event[0] == 'prompt': self.wfile.write(sse({'type':'prompt','n':event[1]}))
+                    elif event[0] == 'token':
+                        delta = streamer.feed(event[1])
+                        if delta:
+                            text += delta; self.wfile.write(sse({'type':'delta','text':delta})); self.wfile.flush()
+                            if len(text) - persisted_at >= 64 or time.monotonic() - last_persist >= .25:
+                                S['store'].update_text(rid, text); persisted_at, last_persist = len(text), time.monotonic()
+                    elif event[0] == 'done':
+                        _, final_text, n, sec = event; tail = streamer.finish()
+                        if tail: text += tail; self.wfile.write(sse({'type':'delta','text':tail}))
+                        last = sess.last_for(cid)
+                        meta = dict(prompt_tokens=last['prompt_tokens'], gen_tokens=n, sec=sec, ctx=commands.ctx(sess, lm, cid))
+                        self.wfile.write(sse(dict(type='done',request_id=rid,status='completed',n=n,sec=round(sec,2),
+                                                 prompt_tokens=last['prompt_tokens'],ctx=meta['ctx']))); self.wfile.flush()
+                        S['store'].finish_request(rid, 'completed', final_text, meta=meta)
+            finally:
+                S['generation_lock'].release()
+        except GenerationCancelled:
+            if generator is not None: generator.close()
+            S['store'].finish_request(rid, 'interrupted', text, error='사용자가 중지함')
+            try: self.wfile.write(sse({'type':'interrupted','request_id':rid,'status':'interrupted','message':'생성 중지됨'})); self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError): pass
+        except (BrokenPipeError, ConnectionResetError):
+            task['event'].set()
+            if generator is not None: generator.close()
+            S['store'].finish_request(rid, 'interrupted', text, error='연결 종료')
+        except Exception as e:
+            if generator is not None: generator.close()
+            S['store'].finish_request(rid, 'error', text, error=str(e))
+            try: self.wfile.write(sse({'type':'error','request_id':rid,'status':'error','message':str(e)})); self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError): pass
+        finally:
+            task['done'].set()
+            with S['tasks_lock']: S['tasks'].pop(rid, None)
+
+    def _watch_disconnect(self, task):
+        """생성 lock 대기 중에도 클라이언트 연결 종료를 취소 신호로 바꾼다."""
+        while not task['done'].wait(.2):
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                if readable and self.connection.recv(1, socket.MSG_PEEK) == b'':
+                    task['event'].set(); return
+            except (OSError, ValueError):
+                task['event'].set(); return
+
+    def log_message(self, *args): pass
 
 
-def start(host='127.0.0.1', port=8765, ckpt=None, device='cpu', background=False):
-    """서버를 띄우고 모델을 스레드에서 로드. background=True면 서버 스레드를 돌려주고 바로 돌아온다 (app.py)."""
-    S['device'], S['ckpt'] = device, ckpt
-    srv = ThreadingHTTPServer((host, port), H)
-    threading.Thread(target=load, daemon=True).start()
+def start(host='127.0.0.1', port=8765, ckpt=None, device='cpu', background=False, db_path=None):
+    initialize(db_path); S['device'], S['stopping'] = device, False
+    srv = Server((host, port), H)
+    try: load_async(ckpt, False)
+    except Exception as e:
+        with S['state_lock']: S['status'], S['load_error'], S['loading'] = '모델 로드 실패', str(e), False
     if background:
-        t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
-        return srv
+        threading.Thread(target=srv.serve_forever, daemon=True).start(); return srv
     print('http://localhost:{}  (Ctrl+C 종료)'.format(srv.server_address[1]))
-    srv.serve_forever()
+    try: srv.serve_forever()
+    finally: stop(srv, shutdown=False)
+
+
+def stop(srv, shutdown=True):
+    if S['stopping']: return
+    S['stopping'] = True
+    with S['tasks_lock']:
+        for task in S['tasks'].values(): task['event'].set()
+    if shutdown: srv.shutdown()
+    srv.server_close()
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        with S['tasks_lock']:
+            if not S['tasks']: break
+        time.sleep(.05)
+    thread = S.get('load_thread')
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=max(0, deadline - time.monotonic()))
+    with S['tasks_lock']:
+        workers_done = not S['tasks']
+    loader_done = thread is None or not thread.is_alive()
+    if S['store'] is not None and workers_done and loader_done:
+        S['store'].close(); S['store'] = None
+    with S['state_lock']:
+        S['lm'], S['sess'], S['loading'], S['load_thread'] = None, None, False, None
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--ckpt', default=None, help='기본: models_dir의 마지막 SFT 체크포인트')
-    ap.add_argument('--device', default='cpu', choices=['cpu', 'mps'])
-    ap.add_argument('--port', type=int, default=8765)
-    ap.add_argument('--host', default='127.0.0.1')
-    a = ap.parse_args()
-    start(a.host, a.port, a.ckpt, a.device)
+    parser = argparse.ArgumentParser(); parser.add_argument('--ckpt'); parser.add_argument('--device', default='cpu', choices=['cpu','mps'])
+    parser.add_argument('--port', type=int, default=8765); parser.add_argument('--host', default='127.0.0.1'); parser.add_argument('--db')
+    args = parser.parse_args(); start(args.host, args.port, args.ckpt, args.device, db_path=args.db)
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == '__main__': main()

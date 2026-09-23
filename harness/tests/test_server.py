@@ -1,0 +1,97 @@
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'harness' / 'src'))
+sys.path.insert(0, str(ROOT / 'src'))
+
+import server
+from store import Store
+
+
+class ServerCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self.tmp.name, 'state.sqlite3'), {
+            'models_dir': os.path.join(self.tmp.name, 'models'),
+            'index_dir': os.path.join(self.tmp.name, 'index'),
+            'tools': {'calc': True, 'clock': True, 'search': True},
+        })
+        self.old = {key: server.S[key] for key in server.S}
+        server.S.update(store=self.store,
+                        cfg={'models_dir': os.path.join(self.tmp.name, 'models'),
+                             'index_dir': os.path.join(self.tmp.name, 'index')},
+                        lm=None, sess=None, tasks={}, stopping=False,
+                        status='모델 준비 필요', loading=False, load_error=None)
+
+    def tearDown(self):
+        self.store.close()
+        server.S.clear()
+        server.S.update(self.old)
+        self.tmp.cleanup()
+
+    def test_clear_without_model_removes_echoes_and_cancels_active_request(self):
+        self.store.create_conversation('c', '제목')
+        self.store.add_system('c', '기존 시스템 메시지')
+        self.store.start_request('c', 'running', '질문')
+        self.store.set_running('running')
+        event = threading.Event()
+        server.S['tasks']['running'] = {
+            'event': event, 'done': threading.Event(), 'conversation_id': 'c'}
+
+        response = {}
+        handler = object.__new__(server.H)
+        handler._json = lambda obj, code=200: response.update(obj=obj, code=code)
+        handler._command({'line': '/clear', 'conversation_id': 'c'})
+
+        self.assertTrue(event.is_set())
+        self.assertEqual(response['obj']['message'], '이력 비움')
+        self.assertFalse(response['obj']['state']['ready'])
+        self.assertEqual(response['obj']['conversation']['id'], 'c')
+        self.assertEqual(response['obj']['conversation']['title'], '제목')
+        self.assertEqual(response['obj']['conversation']['items'], [])
+        self.assertIsNone(self.store.request_status('running'))
+
+    def command(self, line, conversation_id='c'):
+        response = {}
+        handler = object.__new__(server.H)
+        handler._json = lambda obj, code=200: response.update(obj=obj, code=code)
+        handler._command({'line': line, 'conversation_id': conversation_id})
+        return response
+
+    def test_app_commands_work_without_model_and_do_not_add_log_items(self):
+        self.store.create_conversation('c', '원래 제목')
+        self.store.start_request('c', 'r', '질문')
+        self.store.finish_request('r', 'completed', '답', meta={'ctx': '저장 당시 context'})
+        before = list(self.store.conversation('c')['items'])
+
+        renamed = self.command('/rename 바꾼 제목')['obj']
+        self.assertEqual(renamed['action'], 'renamed')
+        self.assertEqual(renamed['conversation']['title'], '바꾼 제목')
+        self.assertEqual(renamed['conversation']['items'], before)
+        self.assertEqual(self.command('/resume c')['obj']['conversation']['id'], 'c')
+        self.assertEqual(self.command('/resume')['obj']['action'], 'resume')
+        self.assertEqual(self.command('/context')['obj']['context'], '저장 당시 context')
+        self.assertEqual(self.command('/model')['obj']['action'], 'model')
+
+        exported = self.command('/export json')['obj']['export']
+        self.assertEqual(exported['format'], 'json')
+        self.assertIn('"바꾼 제목"', exported['content'])
+        created = self.command('/new')['obj']['conversation']
+        self.assertNotEqual(created['id'], 'c')
+        self.assertEqual(self.store.conversation('c')['items'], before)
+
+    def test_resume_rejects_ambiguous_title(self):
+        self.store.create_conversation('one', '같은 제목')
+        self.store.create_conversation('two', '같은 제목')
+        with self.assertRaisesRegex(ValueError, '여러 개'):
+            self.command('/resume 같은 제목')
+
+
+if __name__ == '__main__':
+    unittest.main()

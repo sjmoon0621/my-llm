@@ -8,6 +8,7 @@ cd "$(dirname "$0")/.."
 .venv/bin/pyinstaller --noconfirm --clean --windowed --name "my-llm harness" \
   --distpath harness/dist --workpath harness/build --specpath harness/build \
   --paths src --paths harness/src \
+  --icon "$(pwd)/harness/assets/app-icon.icns" \
   --hidden-import bpe --hidden-import model_v2 \
   --add-data "$(pwd)/harness/app/index.html:app" \
   --add-data "$(pwd)/harness/src:src" \

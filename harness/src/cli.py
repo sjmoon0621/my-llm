@@ -67,9 +67,14 @@ def main():
                 lm, msg = commands.apply(line, sess, lm)
             except EOFError:
                 break
+            except Exception as e:
+                msg = '오류: {}'.format(e)
             print('\n'.join('  ' + l for l in msg.split('\n')))
             continue
-        stream(sess, line, lm)
+        try:
+            stream(sess, line, lm)
+        except Exception as e:
+            print('\n  오류: {}'.format(e))
 
 
 if __name__ == '__main__':
