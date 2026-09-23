@@ -2,8 +2,9 @@
 
     .venv/bin/python src/sft/make_tool_sft.py
 
-출력: data/sft/tool_sft.jsonl   훈련용 (calc ~2,900 · clock 500 · search 5,006 · none ~175)
-      data/sft/tool_eval.jsonl  보류 평가용 (calc 60 · clock 40 · none 10) — search 평가는 rag_eval.jsonl 재사용
+출력: data/sft/tool_sft.jsonl   훈련용 (calc ~2,900 + 말숫자·문장제 ~1,600 · clock 500 · search 5,006 · none 175)
+      data/sft/tool_eval.jsonl  보류 평가용 (calc 60 · 말숫자 한 단계 40 · 두 단계 20 · clock 40 · none 10)
+                                search 평가는 rag_eval.jsonl 재사용
 
 레코드 (notes/24 §5 · 하네스 TOOL_FORMAT.md):
     {"kind":"tool", "tool":"calc", "q":"12 곱하기 34는?", "call":"calc 12*34", "result":"408", "a":"12 × 34 = 408입니다."}
@@ -109,6 +110,82 @@ def convert_arith():
     return out
 
 
+# ─────────────────────────────────────────── calc: 말로 쓴 숫자 · 문장제 (Sub Model 역할)
+# 하네스 정규식(find_expr)은 "12×34" 같은 식만 뽑는다. "삼백에서 오십 빼면", "사과 세 개씩 네 명이면"은
+# 모델이 식을 써야 한다 — forced 모드에서 하네스가 `<|tool|>calc`까지 넣고 모델이 ` 300-50<|end|>`를 쓴다.
+# step: 1 = 한 단계, 2 = 두 단계 연산 (notes/12: 소형은 다단계 추론이 약하다 — 평가에서 갈라 본다)
+_D = '영일이삼사오육칠팔구'
+
+
+def sino(n):
+    """한자어 수사: 300 → 삼백, 1250 → 천이백오십, 10 → 십."""
+    if n == 0:
+        return '영'
+    out = ''
+    for unit, name in ((1000, '천'), (100, '백'), (10, '십'), (1, '')):
+        d, n = divmod(n, unit)
+        if d:
+            out += ('' if d == 1 and name else _D[d]) + name
+    return out
+
+
+_NATIVE = {1: '한', 2: '두', 3: '세', 4: '네', 5: '다섯', 6: '여섯', 7: '일곱', 8: '여덟', 9: '아홉', 10: '열',
+           11: '열한', 12: '열두', 15: '열다섯', 20: '스무'}
+
+
+def native(n):
+    return _NATIVE[n]
+
+
+WORD_T = [
+    # (질문, 식, 답, 단계)  a·b·c: 숫자,  A·B: 한자어,  na·nb: 고유어
+    ("{A}에서 {B} 빼면?", "{a}-{b}", "{R}입니다.", 1),
+    ("{A} 더하기 {B}는 얼마야?", "{a}+{b}", "{R}입니다.", 1),
+    ("{A} 곱하기 {B}는?", "{a}*{b}", "{R}입니다.", 1),
+    ("{A}을 {B}로 나누면?", "{a}/{b}", "{R}입니다.", 1),
+    ("사과 {na} 개씩 {nb} 명에게 주면 모두 몇 개야?", "{a}*{b}", "모두 {R}개입니다.", 1),
+    ("{a}명이 {c}원씩 내면 모두 얼마야?", "{a}*{c}", "모두 {R}원입니다.", 1),
+    ("사탕 {m}개를 {b}명이 똑같이 나누면 한 명에 몇 개야?", "{m}/{b}", "한 명에 {R}개씩입니다.", 1),
+    ("시속 {c}km로 {b}시간 가면 몇 km야?", "{c}*{b}", "{R}km입니다.", 1),
+    ("가로 {a}cm, 세로 {b}cm인 직사각형 넓이는?", "{a}*{b}", "넓이는 {R}cm²입니다.", 1),
+    ("{c}원짜리를 {b}개 사면 얼마야?", "{c}*{b}", "{R}원입니다.", 1),
+    ("한 상자에 {a}개씩 {b}상자면 몇 개야?", "{a}*{b}", "{R}개입니다.", 1),
+    ("{c}원짜리 물건을 {p}% 할인하면 얼마야?", "{c}*(100-{p})/100", "{R}원입니다.", 2),
+    ("사과 {a}개씩 {b}명에게 주고 {s}개가 남았으면 처음에 몇 개였어?", "{a}*{b}+{s}", "처음에 {R}개였습니다.", 2),
+    ("{c}원 있었는데 {d}원짜리를 {b}개 샀으면 얼마 남아?", "{c}-{d}*{b}", "{R}원 남습니다.", 2),
+    ("{a}명이 {c}원씩 내고 {d}원을 돌려받았으면 모두 얼마 낸 거야?", "{a}*{c}-{d}", "모두 {R}원입니다.", 2),
+    ("한 시간에 {a}쪽 읽으면 {m}쪽은 몇 시간 걸려?", "{m}/{a}", "{R}시간 걸립니다.", 1),
+]
+
+
+def gen_word(k):
+    out = []
+    for i in range(k):
+        qt, et, at, step = WORD_T[i % len(WORD_T)]
+        a, b = rng.randint(2, 12), rng.randint(2, 12)
+        if '{na}' in qt:
+            a, b = rng.choice(list(_NATIVE)), rng.choice([2, 3, 4, 5, 6, 7, 8, 9, 10])
+        v = dict(a=a, b=b, c=rng.choice(range(500, 20001, 500)), p=rng.choice([10, 20, 25, 30, 50]),
+                 s=rng.randint(1, 9), m=a * b * rng.randint(1, 5))
+        v['d'] = rng.choice(range(100, max(200, v['c'] // (b + 1)), 100))
+        if '{A}' in qt:
+            v['a'], v['b'] = rng.randint(10, 999), rng.randint(2, 99)
+            if '/' in et:
+                v['a'] = v['b'] * rng.randint(2, 50)
+            if '-' in et and v['a'] < v['b']:
+                v['a'], v['b'] = v['b'], v['a']
+            v['A'], v['B'] = sino(v['a']), sino(v['b'])
+        if '{na}' in qt:
+            v['na'], v['nb'] = native(v['a']), native(v['b'])
+        expr = et.format(**v)
+        r = calc(expr)
+        if r.startswith('계산 불가') or r.startswith('-'):
+            continue
+        q = qt.format(**v)
+        out.append(dict(rec('calc', q, 'calc ' + expr, r, at.format(R=r, **v)), step=step, word=True))
+    return out
+
+
 # ─────────────────────────────────────────── clock
 CLOCK_T = [
     ("오늘 며칠이야?", 'date'), ("오늘 날짜 알려줘", 'date'), ("오늘이 몇 월 며칠이지?", 'date'), ("오늘 날짜가 어떻게 돼?", 'date'),
@@ -206,14 +283,16 @@ NONE = [
 
 def main():
     calc_t = gen_calc(1100)
+    word = gen_word(1700)
     calc_a = convert_arith()
     clock = gen_clock(540)
     search = convert_rag()
     none = [{"source": "tool-none", "question": q, "answer": a} for q, a in NONE]
-    rng.shuffle(calc_t); rng.shuffle(clock); rng.shuffle(none)
+    rng.shuffle(calc_t); rng.shuffle(clock); rng.shuffle(none); rng.shuffle(word)
+    w1 = [r for r in word if r['step'] == 1]; w2 = [r for r in word if r['step'] == 2]
 
-    ev = calc_t[:60] + clock[:40] + none[:10]
-    tr = calc_t[60:] + calc_a + clock[40:] + search + none[10:] * 5    # 대조는 적으니 5벌
+    ev = calc_t[:60] + clock[:40] + none[:10] + w1[:40] + w2[:20]
+    tr = calc_t[60:] + calc_a + clock[40:] + search + none[10:] * 5 + w1[40:] + w2[20:]    # 대조는 적으니 5벌
     rng.shuffle(tr)
     for path, rows in ((OUT_TRAIN, tr), (OUT_EVAL, ev)):
         with open(path, 'w', encoding='utf-8') as f:

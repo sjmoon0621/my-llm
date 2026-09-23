@@ -110,7 +110,7 @@ def turns_of(p):
     return [(p['question'], p['answer'])]
 
 
-def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None, special=None):
+def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None, special=None, tool_mode='auto'):
     """(x, y) 배열을 만든다. y의 마스킹된 자리는 IGNORE.
 
     다중 턴은 턴을 이어붙이고 **답변마다 따로** 마스크를 잡는다:
@@ -127,14 +127,26 @@ def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None, special=N
     for p in pairs:
         ids, tgt = [], []
         if p.get('kind') == 'tool':
-            # <|user|> q <|assistant|> <|tool|>call<|end|> <|result|>result<|end|> a <|endoftext|>
-            #          [--- 무시 ---]  [------- loss -------] [----- 무시 -----] [--- loss ---]
-            # 결과 구간에 loss를 걸면 모델이 결과를 지어내는 법을 배운다. 하네스가 넣는 구간이라 무시.
+            # <|user|> q <|assistant|> <|tool|> name ␣args <|end|> <|result|> result <|end|> a <|endoftext|>
+            #
+            #   loss          auto            forced (도식: 분류기가 고르고 하네스가 써 넣는다)
+            #   <|tool|>name  O (도구 선택)    X (하네스가 씀)
+            #   ␣args <|end|> O               calc만 O (Sub Model 역할: 말로 쓴 식 → 12*34), 나머지 X
+            #   결과 구간     X               X   ← 하네스가 넣는 구간. loss를 걸면 결과를 지어내는 법을 배운다
+            #   답            O               O
+            #
+            # 이름과 인자를 **따로** 인코딩한다: 하네스가 [tool]+encode(name)까지 넣고 모델이 이어 쓰는
+            # 경계가 훈련과 추론에서 같은 토큰 경계가 되도록 (harness/TOOL_FORMAT.md).
             n_tool += 1
             t = special
-            q, call, res, a = (tok.encode(p['q']), tok.encode(p['call']), tok.encode(p['result']), tok.encode(p['a']))
-            ids = [uid] + q + [aid] + [t['tool']] + call + [t['end']] + [t['result']] + res + [t['end']] + a + [eot]
-            tgt = ([IGNORE] * (1 + len(q) + 1) + [t['tool']] + call + [t['end']]
+            name, _, arg = p['call'].partition(' ')
+            q, res, a = tok.encode(p['q']), tok.encode(p['result']), tok.encode(p['a'])
+            nm = tok.encode(name)
+            ar = (tok.encode(' ' + arg) if arg else []) + [t['end']]
+            ids = [uid] + q + [aid] + [t['tool']] + nm + ar + [t['result']] + res + [t['end']] + a + [eot]
+            head = [t['tool']] + nm if tool_mode == 'auto' else [IGNORE] * (1 + len(nm))
+            args = ar if (tool_mode == 'auto' or name == 'calc') else [IGNORE] * len(ar)
+            tgt = ([IGNORE] * (1 + len(q) + 1) + head + args
                    + [IGNORE] * (1 + len(res) + 1) + a + [eot])
         else:
             ts = turns_of(p)
@@ -254,6 +266,9 @@ def main():
     p.add_argument('--resume', action='store_true')
     p.add_argument('--progress', default='auto',
                    choices=['auto', 'bar', 'plain', 'off'])
+    p.add_argument('--tool-mode', default='auto', choices=['auto', 'forced'],
+                   help='도구 쌍의 loss 위치. auto = 모델이 도구 선택·호출까지 배움 / forced = 분류기·하네스가 '
+                        '고르고 모델은 calc 식 쓰기와 결과 읽기만 (harness-structure.png 도식)')
     p.add_argument('--device', default='auto', choices=['auto', 'cuda', 'mps', 'cpu'])
     p.add_argument('--amp', default='auto', choices=['auto', 'on', 'off'],
                    help='fp16 autocast + GradScaler. auto = CUDA에서만 (train_gpt.py와 동일)')
@@ -361,9 +376,9 @@ def main():
             {k: "{:.2f}%".format(v / len(pairs) * 100) for k, v in c.most_common()}))
     val_pairs, train_pairs = pairs[:a.n_val], pairs[a.n_val:]
     Xtr, Ytr = build(train_pairs, tok, uid, aid, tok.eot_id, a.block_size,
-                     pad_to=None if a.bucket else a.block_size, special=special)
+                     pad_to=None if a.bucket else a.block_size, special=special, tool_mode=a.tool_mode)
     Xva, Yva = build(val_pairs, tok, uid, aid, tok.eot_id, a.block_size,
-                     pad_to=a.block_size, verbose=False, special=special)   # val은 늘 고정 — 값 비교용
+                     pad_to=a.block_size, verbose=False, special=special, tool_mode=a.tool_mode)   # val은 늘 고정
     batcher = None
     if a.bucket:
         batcher = PoolBatcher(Xtr, Ytr, a.batch_size, tok.eot_id,
@@ -470,7 +485,7 @@ def main():
 
     base = dict(cfg=cfg, chars_per_token=cpt,
                 tokenizer={'kind': 'bpe', 'merges': tok.merges, 'vocab': tok.vocab},
-                special=special)
+                special=special, tool_mode=a.tool_mode if has_tool_data else None)
     hist, t0, ema = [], time.time(), None
     bar = Progress(max_iters, mode=a.progress)
     logf = open('{}/train.log'.format(OUT), 'a', encoding='utf-8')
