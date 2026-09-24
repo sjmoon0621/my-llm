@@ -1,0 +1,69 @@
+
+*****************************************
+Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+*****************************************
+[W924 11:45:26.433640753 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[W924 11:45:27.200946132 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[W924 11:45:27.229747478 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+CUDA: Tesla T4 · AMP fp16 · DDP 2장
+데이터 로딩...
+  캐시 data/cleaned/corpus_v5 · vocab 21,621 · 2.397자/토큰
+  문서 482,447편 (val 12,078편, 40편마다 1편)
+  출처: books.jsonl, wiki_ko.jsonl, wiki_en.jsonl, namu.jsonl, youtube.jsonl, arith.jsonl, papers.jsonl, korean_qa.jsonl
+  train 1,650,438,077 / val 29,652,888 토큰 · 2.40자/토큰 · 0.04 epoch · 0.6초
+
+이어서 사전학습: runs/25_colab_71m/best.pt
+  문맥 1024 -> 2048  (RoPE 재계산 · 새 파라미터 0개)
+  optimizer는 새로 시작 · best val은 이 런에서 다시 잡는다
+
+[v2] 모델 75.32M · 20층 512차원 8헤드 · 임베딩 14.7% · 문맥 2048토큰(4908자) · cuda:0
+250 스텝 · eval 125마다(10배치) · 스냅샷 100000마다 · 토큰/파라미터 0.87
+============================================================================
+# 2026-09-24 11:45 · ctx2k · 75.32M · 20층 512차원 · vocab 21,621 · 250스텝 0.04epoch
+
+step     0  train 3.2580  val 3.0513  (ppl   21.1)  글자당 1.2732  격차 -0.2067  0.2분
+  -> '그는 자기도 모르게 몸을 떨었다.\n\n"아아 그따위 소리 하는 놈이 감히 나를 이리로 불러들여 뭘 어떻게 하는지?"\n\n제29장. 백의미녀를 속이고, 그의 손에서 벗어나기 위해 전력을 다하는 소년의 모습이 눈에 들어왔다.\n\n구양진은 허리를 비틀다가 말고삐를 움켜쥐었다.\n그녀는 허리에 붙은 큼직한 구두통을 내려다보고 있었다.\n그는 이제부터 한순간도 멈춰선 사람이 아니었다.\n\n"무당! 노'
+[rank1]:W0924 11:45:56.440000 60 torch/_logging/_internal.py:1204] [0/0] Profiler function <class 'torch.autograd.profiler.record_function'> will be ignored
+[rank0]:W0924 11:45:56.440000 59 torch/_logging/_internal.py:1204] [0/0] Profiler function <class 'torch.autograd.profiler.record_function'> will be ignored
+/usr/local/lib/python3.12/dist-packages/torch/_inductor/lowering.py:2156: UserWarning: Torchinductor does not support code generation for complex operators. Performance may be worse than eager.
+  warnings.warn(
+/usr/local/lib/python3.12/dist-packages/torch/_inductor/lowering.py:2156: UserWarning: Torchinductor does not support code generation for complex operators. Performance may be worse than eager.
+  warnings.warn(
+[rank0]:W0924 11:46:07.272000 59 torch/_inductor/utils.py:1679] [4/0] Not enough SMs to use max_autotune_gemm mode
+[rank1]:W0924 11:46:07.272000 60 torch/_inductor/utils.py:1679] [4/0] Not enough SMs to use max_autotune_gemm mode
+  ██························  10.0%  25/250  loss 3.108  lr 5.8e-05  ep 0.00  4:34<41:10
+  █████·····················  20.0%  50/250  loss 3.090  lr 5.8e-05  ep 0.01  7:32<30:11
+  ███████···················  30.0%  75/250  loss 3.063  lr 5.4e-05  ep 0.01  10:30<24:31
+  ██████████················  40.0%  100/250  loss 3.057  lr 4.7e-05  ep 0.02  13:28<20:12
+  █████████████·············  50.0%  125/250  loss 3.045  lr 3.8e-05  ep 0.02  16:25<16:25
+
+step   125  train 2.7102  val 3.0246  (ppl   20.6)  글자당 1.2620  격차 +0.3144  16.6분
+  -> '그는 그의 아들, 즉 그의 형제, 라스무스 또는 라테라(Lothair)는 자신의 부친에게서 사촌인 그레고리우스 6세, 즉 그레고리우스 6세의 백작 요한(Johann)의 아들로 태어났다.\n\n그는 그의 형제, 그레고리우스 6세가 자신의 영리한 외삼촌이라고 주장하여, 그가 한 것처럼 그의 형제, 혹은 그레고리우스 6세가 그의 형제라고 주장하였다. 그러나 형 요한은 그의'
+  ███████████████···········  60.0%  150/250  loss 3.035  lr 2.9e-05  ep 0.02  19:39<13:06
+  ██████████████████········  70.0%  175/250  loss 3.020  lr 2.0e-05  ep 0.03  22:36<9:41
+  ████████████████████······  80.0%  200/250  loss 3.029  lr 1.3e-05  ep 0.03  25:34<6:23
+  ███████████████████████···  90.0%  225/250  loss 3.032  lr 7.8e-06  ep 0.04  28:31<3:10
+  ██████████████████████████ 100.0%  250/250  loss 3.035  lr 6.0e-06  ep 0.04  31:29<0:00
+
+step   250  train 2.9751  val 3.0205  (ppl   20.5)  글자당 1.2603  격차 +0.0454  31.7분
+  -> '그는 6000만 달러의 상금이 있었고, 이 수치가 20만 달러로 상승했다.\n\n뉴욕타임스지는 2017년 9월 1일, 세계보건기구(WHO)는 미네소타주립대학교의 산하 공동 연구원 협의체와 함께 "미국에서 25,000만 달러 이상의 투자를 유치하고, 200만 명 이상의 사람들을 돕기 위해 100개 이상의 프로그램을 개발하기 시작했다"고'
+/usr/local/lib/python3.12/dist-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+============================================================================
+완료 · best val 3.0205 (ppl 20.5, 글자당 1.2603) · 31.8분
+manifest: runs/ctx2k/manifest.md
+
+=== 여러 프롬프트 ===
+
+['그는']
+  '그는 2015년, 2015년, 2016년, 2017년, 2018년, 2019년, 2020년 세 번의 선거를 통해 2명의 후보자가 당선되었다. 또한 2019년 대통령 선거에서는 2명의 후보자에게 각각 한 명이 당선되었다. 2020년 2월 14일, 2020년 1월 23일, 2021년 1월 29일, 2022년 1월 29일, 2022년 2월 18일, 2022년 6월 20일, 2022년 9월 27일,'
+
+['빛의 속도는']
+  '빛의 속도는 느림에도 불구하고 매우 빠른 속도로 이동한다.\n\n그러나 과학자 가운데는 이것이 아주 놀라운 발견의 일이라는 것을 알아차리지 못하는 사람이 꽤 있다.\n그것은 그 이론이 매우 어려운 분야이기 때문이다.\n예를 들면, 만약 물리학자들이 실제로 그러한 이론에 대하여 관심을 가지고 있었다면, 그들은 그것을 받아들이지 못했을 것이다.\n그 이론은 물리학자들이 가장 먼저 관심을 가지고 있었거나 가장 잘 알고 있는 이론이다.\n이 이론은 그 이론이 물리학에서 일어난 현상처럼 아주 세밀한 방법으로 설명될 수 있다는 것을 보여주기 때문이다.\n이 이론에 따르면, 어떤 이론이 어떤 원리로 작용하고 있는지 아니면 그 이론에 관해서 무엇을 알 수 있었는지에 대해서 수학적으로 입증할 수 있다.\n\n아인슈타인은 상대성이론에서 특수상대성이론을 완성시킨다는 것이 어떤 의미에서 대단한 일이라고 생각했다.\n아인슈타인의 일반상대성이론은 모든'
+
+['조선']
+  '조선성(慶尙城) 대릉하(大陵下)에 배향 된 대좌(大坐)의 하나이며, 그 후 시호(諡號)가 시호(諡號)로 하(下)로 바꾸었다.\n\n양광도에 있는 동림사(東林寺)는 양광도 덕정(德政)의 3대 보배 중의 하나이다. 경남 남한 성에 속하여 남한 고유의 서화가 전해지고 있으나, 양광도는 도성의 옛 이름이다.\n\n양광도 경북 진주시에 있는, 1992년도 양광학원 축제 이후, 매년 200여 종의 옥이 출토되어 전 세계적으로 명성과 명성을 획득하였다.\n\n남북국시대에는 선종의 하나로, 남조(南朝)의 서화와 고려조의 한 작품으로'
+
+['The ']
+  'The 1970s, the Tangier-class aircraft used in the Vietnam War, the Tangier-class transport aircraft from Hong Kong and Hong Kong on the 1980s.\n\nIn the 1980s, the Tangier-class aircraft were sold, and the Tangier-class aircraft were sold to the China Air Telescope, a Chinese T-500. In the 1980s, the Tangier-class aircraft were sold to China Airways, a Chinese T-600. However, the Tangier-class aircraft were sold to China Airways, and in the 1990s, the Tangier-class aircraft were sold to China Airways, a Chinese T-800.\n\nAfter the Vietnam War, the T-142'
+[rank0]:[W924 12:17:45.951114123 ProcessGroupNCCL.cpp:1553] Warning: WARNING: destroy_process_group() was not called before program exit, which can leak resources. For more info, please see https://pytorch.org/docs/stable/distributed.html#shutdown (function operator())

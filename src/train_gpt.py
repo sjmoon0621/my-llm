@@ -216,8 +216,12 @@ def load_npy(dirpath):
     M1 통합메모리에서는 이 차이가 크다.
     """
     meta = json.load(open(os.path.join(dirpath, 'split.json'), encoding='utf-8'))
-    tr = np.load(os.path.join(dirpath, 'tokens_train.npy'), mmap_mode='r')   # 4GB급도 RAM 안 먹음
-    va = np.load(os.path.join(dirpath, 'tokens_val.npy'))
+    if os.path.exists(os.path.join(dirpath, 'tokens_train.npy')):
+        tr = np.load(os.path.join(dirpath, 'tokens_train.npy'), mmap_mode='r')   # 4GB급도 RAM 안 먹음
+        va = np.load(os.path.join(dirpath, 'tokens_val.npy'))
+    else:   # 코퍼스 v6 (build_corpus_v6.py): 헤더 없는 uint16 .bin — npy 변환에 디스크 2배가 들어서
+        tr = np.memmap(os.path.join(dirpath, 'tokens_train.bin'), dtype=np.uint16, mode='r')
+        va = np.fromfile(os.path.join(dirpath, 'tokens_val.bin'), dtype=np.uint16)
     tok = BPE.load(meta['tokenizer'])
     load_npy.meta = meta                    # manifest에 실제 값을 쓰기 위해
     assert len(tok.vocab) == meta['vocab_size'], "토크나이저와 캐시 불일치"

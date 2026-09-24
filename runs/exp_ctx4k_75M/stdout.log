@@ -1,0 +1,69 @@
+
+*****************************************
+Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+*****************************************
+[W924 12:17:50.171339887 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[W924 12:17:52.109926994 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[W924 12:17:52.130221959 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+CUDA: Tesla T4 · AMP fp16 · DDP 2장
+데이터 로딩...
+  캐시 data/cleaned/corpus_v5 · vocab 21,621 · 2.397자/토큰
+  문서 482,447편 (val 12,078편, 40편마다 1편)
+  출처: books.jsonl, wiki_ko.jsonl, wiki_en.jsonl, namu.jsonl, youtube.jsonl, arith.jsonl, papers.jsonl, korean_qa.jsonl
+  train 1,650,438,077 / val 29,652,888 토큰 · 2.40자/토큰 · 0.04 epoch · 0.1초
+
+이어서 사전학습: runs/ctx2k/best.pt
+  문맥 2048 -> 4096  (RoPE 재계산 · 새 파라미터 0개)
+  optimizer는 새로 시작 · best val은 이 런에서 다시 잡는다
+
+[v2] 모델 75.32M · 20층 512차원 8헤드 · 임베딩 14.7% · 문맥 4096토큰(9816자) · cuda:0
+250 스텝 · eval 125마다(10배치) · 스냅샷 100000마다 · 토큰/파라미터 0.87
+============================================================================
+# 2026-09-24 12:17 · ctx4k · 75.32M · 20층 512차원 · vocab 21,621 · 250스텝 0.04epoch
+
+step     0  train 3.0039  val 3.1640  (ppl   23.7)  글자당 1.3202  격차 +0.1600  0.2분
+  -> '그는 이 사실을 증명하기 위해 1814년 3월 1일부터 4월 24일 사이에 22회 씩을 관측했다.\n1814년에 그는 12회, 1815년에 14회, 그리고 1816년에는 6회, 1817년에는 24회 관측을 수행했다.\n\n1840년, 17세 때 파리에서 열린 유럽 국가 회의에 참석했다.\n184'
+[rank0]:W0924 12:18:14.428000 684 torch/_logging/_internal.py:1204] [0/0] Profiler function <class 'torch.autograd.profiler.record_function'> will be ignored
+[rank1]:W0924 12:18:14.429000 685 torch/_logging/_internal.py:1204] [0/0] Profiler function <class 'torch.autograd.profiler.record_function'> will be ignored
+/usr/local/lib/python3.12/dist-packages/torch/_inductor/lowering.py:2156: UserWarning: Torchinductor does not support code generation for complex operators. Performance may be worse than eager.
+  warnings.warn(
+/usr/local/lib/python3.12/dist-packages/torch/_inductor/lowering.py:2156: UserWarning: Torchinductor does not support code generation for complex operators. Performance may be worse than eager.
+  warnings.warn(
+[rank0]:W0924 12:18:21.917000 684 torch/_inductor/utils.py:1679] [4/0] Not enough SMs to use max_autotune_gemm mode
+[rank1]:W0924 12:18:22.062000 685 torch/_inductor/utils.py:1679] [4/0] Not enough SMs to use max_autotune_gemm mode
+  ██························  10.0%  25/250  loss 3.059  lr 5.8e-05  ep 0.00  5:08<46:13
+  █████·····················  20.0%  50/250  loss 3.040  lr 5.8e-05  ep 0.01  8:55<35:43
+  ███████···················  30.0%  75/250  loss 3.016  lr 5.4e-05  ep 0.01  12:42<29:40
+  ██████████················  40.0%  100/250  loss 2.999  lr 4.7e-05  ep 0.02  16:30<24:45
+  █████████████·············  50.0%  125/250  loss 2.991  lr 3.8e-05  ep 0.02  20:17<20:17
+
+step   125  train 2.9194  val 3.1571  (ppl   23.5)  글자당 1.3173  격차 +0.2377  20.5분
+  -> '그는 내가 이 모든 과정을 망쳐버릴 거라는 사실을 알고 있었는지?\n나를 잊어선 안 된다.\n나는 내 의지와는 상관없이 이 모든 일을 할 수 있었다.\n결국 나는 이 모든 일을 다 할 수 있었다.\n\n그 무렵 나는 그 남자를 만나, 그가 자신의 소망을 실현하기를 바라고, 그의 소원을 충족하기 위해 그에게 매료된 모든 존재들을 사랑한다는 사실을 알았다.\n그에게 매료된 존재들은, 그 자신에게서 완전히 다른 모습을 드러냈다.\n하지만 그 모든 것을.\n\n우리는 서로'
+  ███████████████···········  60.0%  150/250  loss 2.990  lr 2.9e-05  ep 0.02  24:23<16:15
+  ██████████████████········  70.0%  175/250  loss 2.990  lr 2.0e-05  ep 0.03  28:10<12:04
+  ████████████████████······  80.0%  200/250  loss 2.965  lr 1.3e-05  ep 0.03  31:58<7:59
+  ███████████████████████···  90.0%  225/250  loss 2.981  lr 7.8e-06  ep 0.04  35:45<3:58
+  ██████████████████████████ 100.0%  250/250  loss 2.972  lr 6.0e-06  ep 0.04  39:31<0:00
+
+step   250  train 3.0858  val 3.1531  (ppl   23.4)  글자당 1.3157  격차 +0.0673  39.8분
+  -> '그는 내가 생각한 대로 내가 생각하고, 또 생각하는 것이 아니라 내 마음속에 있는 꿈속에 있는 꿈속에서 나는 나를 만나게 되었다.\n\n이어서, 나를 둘러싸고 있는 커다란 촛불이,\n\n가을이 되어 눈이 내리는 풍경 속으로 들어섰다가 어느덧 해가 뜨면서 냇물 위에 달이 비쳐들었다.\n그 냇물은 그윽한 물과 함께 한없이 깊어 갔다.\n그것은 눈이 비치기 시작하기 전이면 보였던 안개가 완전히 사라지기 전에 흘러온 것이다.\n\n이 말을 듣고 나는,'
+/usr/local/lib/python3.12/dist-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+============================================================================
+완료 · best val 3.1531 (ppl 23.4, 글자당 1.3157) · 39.8분
+manifest: runs/ctx4k/manifest.md
+
+=== 여러 프롬프트 ===
+
+['그는']
+  '그는 두 사람의 운명을 결정하는 것이라면, 왜 그럴까?\n\n세 번째, 나는 그가 111111111111111111111111111111111111111111111111111111111111111111211111111\n\n이 책의 서두를 다시 보자.\n만약 2000년 10월 29일, 10년 뒤, 2006년 1월 29일에, 2006년 10월 29일이라면, 2006년 10월 29일, 2007년 10월'
+
+['빛의 속도는']
+  '빛의 속도는 어느 정도이지?"\n\n"그, 그런데 여의사가 왜 이 자리에 계신 것이지?"\n\n"그렇다면 그대에게 전해주어야겠군."\n\n"저에게 무슨 일이 생기셨는지요?"\n\n"이젠 내가 이대로 있을 수도 없다. 너희들이 날 도우려 하다니, 나처럼 강해지는 일도 없을 것이다."\n\n그의 목소리는 한풀 꺾여 있었다.\n그의 뇌리에 한줄기 섬광이 번뜩였다.\n\n\'이봐, 이놈! 내 옷은 찢어 죽여도 상관없다고.\'\n\n"나는 지금 이 자리에서 물러나가겠다고 말했어. 나는 절대로 그대들의 뜻을 따를 수 없었어. 그런데 어찌하여 나는 그들을 따르겠는지?"\n\n"이, 이 바보야! 이, 이, 이, 이, 이, 이 무슨 일이냐? 어찌 이, 이, 이, 이, 이,'
+
+['조선']
+  '조선(天使官)에 임명된 사람이, 200명이나 되었다. 4월 1일 13일 아침에는 동지인 김지윤이 김경신의 200명, 김기윤의 300명, 김정윤의 90명, 김기윤의 400명, 김기윤의 400명, 김기윤의 400명, 김기윤의 400명, 김기윤의 400명 등 총 260명을 거느리고, 김경신의 100명, 김기윤의 100명, 김경신의 100명 등 280명을 거느리고 북쪽에서 김경신을 향할 준비를 했다. 북쪽으로 향하는 김경신은, 한양'
+
+['The ']
+  'The 11th century and 10th century BCE from the period of the Bronze Age and the Russo-Byzantine period of the Bronze Age. It was a major source of the ancient inhabitants of the Bronze Age, but the entire population has remained uncertain.\n\nThe Bronze Age is likely built around a small structure, with the roof. The northern part of the site is a small terrace with a height of and a size of 350 metres; two floors and five stories in the center were built in the 14th century. They were constructed by Roman troops, who began using the stone to prevent the fall of the Bronze Age. The whole building was built in the 15th century. The building is believed to have been a Roman'
+[rank0]:[W924 12:58:03.251512135 ProcessGroupNCCL.cpp:1553] Warning: WARNING: destroy_process_group() was not called before program exit, which can leak resources. For more info, please see https://pytorch.org/docs/stable/distributed.html#shutdown (function operator())
