@@ -134,16 +134,61 @@ def read_kdc(kdc, budget=None, drop_refs=False):
     return groups, total
 
 
+def full_dump(out_path, drop_refs):
+    """코퍼스 v6 (400M, notes/25): 029 전량 — TL·VL 모든 zip, 상한 없음.
+
+    v5처럼 그룹 전체를 메모리에 모으면 54억자라 버겁다. zip 하나씩 읽어 책(info 그룹)으로 묶고 바로 쓴다.
+    한 책이 TL과 VL에 나뉘어 있으면 두 줄이 된다 — 문단 순서가 원래 섞여 있어 손해가 없다.
+    """
+    read_kdc.dropped = 0
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    zs = sorted(glob.glob("data/ai hub/029.*/**/*.zip", recursive=True))
+    tot = n_books = 0
+    by_kdc = collections.Counter()
+    with open(out_path, 'w', encoding='utf-8') as out:
+        for zp in zs:
+            groups = collections.defaultdict(list)
+            with zipfile.ZipFile(zp) as z:
+                for name in sorted(x for x in z.namelist() if 'TEXT' in x.upper() and x.endswith('.json')):
+                    for p in json.loads(z.read(name).decode('utf-8-sig'))['paragraphs']:
+                        txt = clean("\n".join(s['text'] for s in p['sentences']))
+                        if len(txt) < 20:
+                            continue
+                        if drop_refs and is_reference(txt):
+                            read_kdc.dropped += 1
+                            continue
+                        groups[json.dumps(p['info'], sort_keys=True, ensure_ascii=False)].append(txt)
+            if not groups:
+                continue
+            for key, paras in groups.items():
+                text = "\n\n".join(paras)
+                if len(text) < 2000:
+                    continue
+                info = json.loads(key)
+                kdc = str(info.get('kdc', ''))
+                out.write(json.dumps({"kdc": kdc, "kdc_name": KDC_NAME.get(kdc, kdc),
+                                      "published_year": info.get('published_year'),
+                                      "author": info.get('author') or None, "n_paragraphs": len(paras),
+                                      "text": text, "n_chars": len(text)}, ensure_ascii=False) + "\n")
+                n_books += 1; tot += len(text); by_kdc[KDC_NAME.get(kdc, kdc)] += len(text)
+            print("  {} · 누적 {:,}권 · {:.1f}억자".format(os.path.basename(zp), n_books, tot / 1e8), flush=True)
+    print("\n029 전량 → {} · {:,}권 · {:,}자 · 참고문헌 문단 제거 {:,}".format(out_path, n_books, tot, read_kdc.dropped))
+    for k, c in by_kdc.most_common(12):
+        print("  {:<10} {:6.2f}억자 {:5.1f}%".format(k, c / 1e8, c / tot * 100))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--drop-refs", action="store_true",
                     help="참고문헌 음차 문단 제거 (run 06~에서 사용, run 04는 끄고 돌렸다)")
-    ap.add_argument("--plan", default="v4", choices=["v4", "v5"],
+    ap.add_argument("--plan", default="v4", choices=["v4", "v5", "v6"],
                     help="v4: 과학 전량+문학·역사·기술 각 1,800만자 (run08~24). v5: 문학 우선 7.7억자")
     ap.add_argument("--out", default=DST)
     ap.add_argument("--per-mult", type=int, default=2,
                     help="KDC별 상한 = 그룹 예산/KDC수 x 이 값. 한 KDC가 지배적이면 키운다")
     args = ap.parse_args()
+    if args.plan == "v6":
+        return full_dump(args.out, args.drop_refs)
     plan = PLAN_V5 if args.plan == "v5" else PLAN
     read_kdc.dropped = 0
     rng = random.Random(SEED)
