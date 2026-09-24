@@ -51,15 +51,12 @@ def sample_source(paths, want, rng, probe_n=200):
         with open(p, encoding='utf-8') as f:
             lines += [(p, i) for i, _ in enumerate(f)]
     rng.shuffle(lines)
-    pick, probe, got = {}, {}, 0
-    for p, i in lines:
-        if got < want:
-            pick.setdefault(p, set()).add(i)
-            got += 1                                           # 길이는 읽을 때 센다 — 여기선 자리만 잡는다
-        elif sum(len(v) for v in probe.values()) < probe_n:
-            probe.setdefault(p, set()).add(i)
-        else:
-            break
+    # 측정용을 **먼저** 뗀다 — 도서처럼 문서 수(2.4만)가 표본 자리보다 적으면 전부 표본으로 가 버린다
+    probe, pick = {}, {}
+    for p, i in lines[:probe_n]:
+        probe.setdefault(p, set()).add(i)
+    for p, i in lines[probe_n:probe_n + want]:
+        pick.setdefault(p, set()).add(i)
     return pick, probe
 
 
@@ -114,6 +111,7 @@ def main():
     t1 = time.time()
     tok = BPE.train(sample, a.max_vocab - len(SPECIAL), a.min_char_freq, no_digit_merge=True, byte_fallback=True)
     print('학습 {:.1f}분 · 병합 {:,}'.format((time.time() - t1) / 60, len(tok.merges)), flush=True)
+    tok.save(os.path.join(a.out_dir, 'bpe_v6_full.json'))           # 측정에서 죽어도 학습은 남게
 
     res = {}
     for V in (32_768, a.max_vocab):
