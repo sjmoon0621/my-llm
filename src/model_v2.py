@@ -197,7 +197,10 @@ class GPTv2(nn.Module):
         self.blocks = nn.ModuleList([Block(C, H, KV, drop, qk) for _ in range(L)])
         self.norm_f = RMSNorm(C)
         self.head = nn.Linear(C, V, bias=False)
-        self.head.weight = self.tok_emb.weight        # weight tying
+        # weight tying — 임베딩 비중이 크면(소형) 묶고, 작아지면(400M: 32k×1024 = 전체의 8.5%) 푼다.
+        # notes/25 §1. 구 체크포인트엔 키가 없다 → 묶음(기존 동작).
+        if cfg.get('tie_emb', True):
+            self.head.weight = self.tok_emb.weight
 
         self.register_buffer('freqs_cis',
                              rope_tables(C // H, T, cfg.get('rope_theta', 10000.0)),

@@ -263,6 +263,8 @@ def main():
     p.add_argument('--max-minutes', type=float, default=0,
                    help='벽시계로 이 분이 지나면 last.pt를 저장하고 깨끗이 종료. Kaggle(12h)·Colab처럼 '
                         '세션이 강제로 끊기는 환경에서 끊기기 전에 나오려고. 0이면 없음. --resume으로 이어감')
+    p.add_argument('--untie', action='store_true',
+                   help='입력 임베딩과 출력층을 따로 둔다 (400M, notes/25). 기본은 묶음')
     p.add_argument('--compile', action='store_true',
                    help='torch.compile로 훈련 스텝만 컴파일. eval·생성은 원본(동적 모양이라 '
                         '컴파일하면 토큰마다 재컴파일). 첫 스텝에 1~2분 컴파일. CUDA 전용')
@@ -429,6 +431,8 @@ def main():
         cfg['n_kv_head'] = a.n_kv_head
     if a.qk_norm:
         cfg['qk_norm'] = True
+    if a.untie:
+        cfg['tie_emb'] = False
     if a.z_loss > 0:
         cfg['z_loss'] = a.z_loss
     # cfg에 arch를 넣어두면 04_generate.py 등이 체크포인트만 보고 클래스를 고를 수 있다.
@@ -445,7 +449,7 @@ def main():
         train_model = torch.compile(train_model)
     if a.compile and not device.startswith('cuda'):
         print("--compile은 CUDA에서만 켠다 (MPS 무시)")
-    n_emb = vocab_size * a.n_embd
+    n_emb = vocab_size * a.n_embd * (2 if a.untie else 1)
 
     # Decision.md: 임베딩·LayerNorm은 weight decay 제외. 지금까지는 dim()>=2 조건이
     # 임베딩(vocab x C)을 decay 그룹에 넣고 있었다 — 문서와 코드 불일치.
