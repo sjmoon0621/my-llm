@@ -478,7 +478,10 @@ def main():
             "  (RoPE 재계산 · 새 파라미터 0개)" if a.arch == 'v2' else ""))
         print("  optimizer는 새로 시작 · best val은 이 런에서 다시 잡는다\n")
     if a.resume and os.path.exists('{}/last.pt'.format(OUT)):
-        ck = torch.load('{}/last.pt'.format(OUT), map_location=device,
+        # CPU로 읽는다. GPU로 바로 읽으면 load_state_dict가 모델·옵티마이저에 복사한 뒤에도 ck가 원본을
+        # 쥐고 있어 같은 내용이 GPU에 두 벌 — 400M은 옵티마이저 포함 4.75GB라 T4 15GB에서 OOM (run28 2회차).
+        # optimizer.load_state_dict는 상태를 파라미터가 있는 장치로 알아서 옮긴다.
+        ck = torch.load('{}/last.pt'.format(OUT), map_location='cpu',
                         weights_only=False)
         model.load_state_dict(ck['model'])
         opt.load_state_dict(ck['optimizer'])
@@ -493,6 +496,7 @@ def main():
             best = 1e9
         else:
             print("재개: step {}부터 (best val {:.4f})\n".format(start_iter, best))
+        del ck                                          # CPU 사본도 바로 놓는다
 
     print("[{}] 모델 {:.2f}M · {}층 {}차원 {}헤드 · 임베딩 {:.1f}% · 문맥 {}토큰({:.0f}자) · {}".format(
         a.arch, n_params / 1e6, a.n_layer, a.n_embd, a.n_head,
