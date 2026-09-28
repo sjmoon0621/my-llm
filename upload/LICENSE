@@ -8,7 +8,7 @@ sj-0.7.1simft.gguf
   https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode
   Its training data includes 나무위키 text licensed CC BY-NC-SA 2.0 KR.
 
-sj-0.5.6simf.gguf, sj-0.5.1si.gguf
+legacy/sj-0.5.6simf.gguf, legacy/sj-0.5.1si.gguf
   Released earlier under the MIT License, which continues to apply to them:
 
   Permission is hereby granted, free of charge, to any person obtaining a copy

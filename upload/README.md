@@ -18,7 +18,7 @@ pipeline_tag: text-generation
 
 A 75M parameter Korean GPT built and trained from scratch.
 Current release: `SJ-0.7.1simft` (`sj-0.7.1simft.gguf`).
-The earlier 11M releases `sj-0.5.6simf.gguf` and `sj-0.5.1si.gguf` are kept in the repository.
+The earlier 11M releases `sj-0.5.6simf.gguf` and `sj-0.5.1si.gguf` are kept in `legacy/`.
 
 In training: a ~400M-parameter successor (run28 — 26 layers · 1024 dim, 32k byte-fallback BPE, 7.6B-token Korean/English/code corpus)
 on Kaggle T4×2. It is not published yet; the training history below is updated as runs finish.
@@ -36,7 +36,7 @@ repetition loops.
 
 | | |
 |---|---|
-| Parameters | 75.32M (14.7% embeddings) |
+| Parameters | 75.32M (14.7% embeddings). The GGUF counts 75.61M: llama.cpp needs 565 extra byte-sequence tokens, whose embedding rows copy `<unk>` |
 | Architecture | 20 layers · 512 dim · 8 heads · RMSNorm · RoPE · SwiGLU · QK-Norm · tied embeddings |
 | GGUF layout | `qwen3` (the model's layout matches Qwen3's; the converter only reorders RoPE pairs, so no weights change) |
 | Context | 1024 tokens (≈2,450 characters) |
@@ -55,7 +55,8 @@ ollama create sj-0.7.1simft -f Modelfile
 ollama run sj-0.7.1simft
 ```
 
-For the previous 11M release, use `Modelfile-0.5.6simf` instead.
+For the previous 11M release, download `legacy/sj-0.5.6simf.gguf` and `legacy/Modelfile-0.5.6simf` into one folder and run
+`ollama create sj-0.5.6simf -f Modelfile-0.5.6simf`.
 
 The bundled `Modelfile` carries settings that are required. Without them the
 model echoes the question back or never stops generating.
@@ -145,7 +146,7 @@ CC BY-NC-SA 4.0 for `sj-0.7.1simft.gguf`, because its training data includes
 나무위키 text under a NonCommercial-ShareAlike license. Non-commercial use only;
 derivatives must carry the same license.
 
-The earlier 11M releases (`sj-0.5.6simf.gguf`, `sj-0.5.1si.gguf`) did not use
+The earlier 11M releases (`legacy/sj-0.5.6simf.gguf`, `legacy/sj-0.5.1si.gguf`) did not use
 나무위키 and were published under MIT; they remain available under MIT.
 
 The terms of the original training data remain with their respective providers.

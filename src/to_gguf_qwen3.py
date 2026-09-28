@@ -185,9 +185,12 @@ def main():
     tokens, merges = build_tokens(tok)
     n_aux = len(tokens) - len(tok.vocab)
     print('토크나이저: {:,}개 (우리 {:,} + 보조 {:,}) · 병합 {:,}'.format(len(tokens), len(tok.vocab), n_aux, len(merges)))
+    if cfg.get('tie_emb', True):         # 공유 가중치는 한 벌만 — output이 없으면 llama.cpp qwen3가 token_embd를 쓴다
+        del t['output.weight']
     if n_aux:                            # 보조 토큰(바이트 중간 조립물) 임베딩 = <unk> 행
         for k in ('token_embd.weight', 'output.weight'):
-            t[k] = torch.cat([t[k], t[k][0:1].repeat(n_aux, 1)], 0)
+            if k in t:
+                t[k] = torch.cat([t[k], t[k][0:1].repeat(n_aux, 1)], 0)
 
     w = gguf.GGUFWriter(out_path, 'qwen3')
     w.add_name(a.name)
