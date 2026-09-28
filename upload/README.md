@@ -1,6 +1,8 @@
 ---
-language: ko
-license: mit
+language:
+  - ko
+  - en
+license: cc-by-nc-sa-4.0
 library_name: gguf
 tags:
   - korean
@@ -8,23 +10,25 @@ tags:
   - from-scratch
   - educational
   - gguf
+  - tool-use
 pipeline_tag: text-generation
 ---
 
 # SJ-ko
 
-An 11M parameter Korean GPT built and trained from scratch.
-Current release: `SJ-0.5.6simf` (`sj-0.5.6simf.gguf`).
-The previous release `sj-0.5.1si.gguf` is kept in the repository.
+A 75M parameter Korean GPT built and trained from scratch.
+Current release: `SJ-0.7.1simft` (`sj-0.7.1simft.gguf`).
+The earlier 11M releases `sj-0.5.6simf.gguf` and `sj-0.5.1si.gguf` are kept in the repository.
 
 In training: a ~400M-parameter successor (run28 — 26 layers · 1024 dim, 32k byte-fallback BPE, 7.6B-token Korean/English/code corpus)
 on Kaggle T4×2. It is not published yet; the training history below is updated as runs finish.
 
 No Hugging Face Transformers, no existing training framework. The BPE tokenizer,
 attention, training loop, and GGUF converter were all written by hand. This is an
-educational project, not a production model.
+educational project, not a production model. It invents facts and can fall into
+repetition loops.
 
-- Live demo: http://49.50.140.57:3000
+- Live demo: http://49.50.140.57:3000 (still serves the previous 11M release, `sj-0.5.6simf`)
 - Author: Sungjin Moon, Seoul National University, Department of Physics & Astronomy, Physics
 - Contact: mongsil88@snu.ac.kr
 
@@ -32,32 +36,55 @@ educational project, not a production model.
 
 | | |
 |---|---|
-| Parameters | 10.97M (12.1% embeddings) |
-| Architecture | 12 layers · 256 dim · 8 heads · RMSNorm · RoPE · SwiGLU · SDPA |
-| Context | 1024 tokens |
-| Vocabulary | 5,208 (character-level BPE trained from scratch; digits kept as single tokens) |
-| Hardware | MacBook Air M1 (MPS) |
-| Pre-training | 160.6M tokens × 2.03 epochs · 18.9 hours |
-| SFT | 47,319 pairs × 2.99 epochs · 5.8 hours |
+| Parameters | 75.32M (14.7% embeddings) |
+| Architecture | 20 layers · 512 dim · 8 heads · RMSNorm · RoPE · SwiGLU · QK-Norm · tied embeddings |
+| GGUF layout | `qwen3` (the model's layout matches Qwen3's; the converter only reorders RoPE pairs, so no weights change) |
+| Context | 1024 tokens (≈2,450 characters) |
+| Vocabulary | 21,626 (byte-fallback BPE trained from scratch, 2.40 characters per token, digits kept as single tokens) |
+| Hardware | Colab T4 → Kaggle T4×2 (pre-training), T4 (SFT) |
+| Pre-training | 1.65B tokens × 1.03 epochs · 26.3억 (2.63B) characters of unique text |
+| SFT | 55,016 training pairs × 2.87 epochs · 71 minutes |
+
+The GGUF was checked against the PyTorch model: greedy generation matches token
+for token on 9 of 9 test prompts (Ollama 0.33.3).
 
 ## Usage (Ollama)
 
 ```bash
-ollama create sj-0.5.6simf -f Modelfile
-ollama run sj-0.5.6simf
+ollama create sj-0.7.1simft -f Modelfile
+ollama run sj-0.7.1simft
 ```
 
-The bundled `Modelfile` carries two settings that are required. Without them the
+For the previous 11M release, use `Modelfile-0.5.6simf` instead.
+
+The bundled `Modelfile` carries settings that are required. Without them the
 model echoes the question back or never stops generating.
 
 ```
 TEMPLATE """{{- range .Messages }}{{- if eq .Role "user" }}<|user|>{{ .Content }}<|assistant|>{{- else }}{{ .Content }}<|endoftext|>{{- end }}{{- end }}"""
 PARAMETER stop "<|endoftext|>"
+PARAMETER stop "<|user|>"
 ```
 
 The template walks `.Messages`, so multi-turn conversations work through
 `/api/chat`. Building the prompt yourself with `raw: true` does not work — the
 special tokens are then treated as plain text rather than control tokens.
+
+### Tools
+
+This release was fine-tuned to call three tools — `calc`, `clock`, and `search`
+(BM25 over a local document index) — through the special tokens `<|tool|>`,
+`<|end|>`, and `<|result|>`. In this "forced" variant the calling program, not
+the model, decides when a tool is needed and writes the tool token; the model then
+fills in the arguments (for `calc`) and answers from the tool's result.
+
+```
+<|user|> question <|assistant|> <|tool|> name args <|end|> <|result|> result <|end|> answer <|endoftext|>
+```
+
+Plain `ollama run` never inserts a tool token, so there the model answers from
+its own weights only. Tool calls need a harness that runs this loop; the harness
+is not part of this repository.
 
 ## Self-hosting the chat UI
 
@@ -66,8 +93,8 @@ no PyTorch). It talks to a local Ollama instance and streams responses.
 
 ```bash
 OLLAMA_HOST=127.0.0.1:11434 ollama serve &
-ollama create sj-0.5.6simf -f Modelfile
-python3 serve_ollama.py --model sj-0.5.6simf --host 0.0.0.0 --port 3000
+ollama create sj-0.7.1simft -f Modelfile
+python3 serve_ollama.py --model sj-0.7.1simft --host 0.0.0.0 --port 3000
 ```
 
 Keep Ollama bound to localhost. Its API has no authentication and allows model
@@ -75,22 +102,27 @@ deletion, so it must never be exposed to the internet.
 
 ## Training data
 
-Pre-training (310M characters)
+Pre-training (corpus v5, 2.63B unique characters; share of the training stream, with repeats)
 
-| Source | Share |
-|---|---|
-| AI Hub, 029.대규모 구매도서 기반 한국어 말뭉치 데이터 | 57.2% |
-| [wikimedia/wikipedia](https://huggingface.co/datasets/wikimedia/wikipedia) 20231101 ko·en (CC BY-SA) | 37.8% |
-| Synthetic arithmetic, generated in Python with guaranteed-correct answers | 5.0% |
+| Source | Repeats | Share |
+|---|---|---|
+| AI Hub, 029.대규모 구매도서 기반 한국어 말뭉치 데이터 | 2 | 42.3% |
+| [wikimedia/wikipedia](https://huggingface.co/datasets/wikimedia/wikipedia) 20231101 en (CC BY-SA) | 1 | 21.0% |
+| [wikimedia/wikipedia](https://huggingface.co/datasets/wikimedia/wikipedia) 20231101 ko (CC BY-SA) | 2 | 18.0% |
+| 나무위키 via [heegyu/namuwiki-extracted](https://huggingface.co/datasets/heegyu/namuwiki-extracted) (2021-03-01 dump, CC BY-NC-SA 2.0 KR) | 1 | 10.3% |
+| Synthetic arithmetic, generated in Python with guaranteed-correct answers | 2 | 3.7% |
+| AI Hub, 121.한국어 성능이 개선된 초거대AI 언어모델 개발 및 데이터 — YouTube subtitle subset | 3 | 2.5% |
+| AI Hub, 018.논문자료 요약 데이터 — abstracts | 1 | 2.0% |
+| AI Hub, 121 — 국립국어원 grammar Q&A subset | 1 | 0.2% |
 
-Supervised fine-tuning (47,319 pairs)
+Supervised fine-tuning (55,588 pairs loaded; 72 longer than 1,024 tokens dropped, 499 held out for validation)
 
 | Source | Count |
 |---|---|
 | AI Hub, 121.한국어 성능이 개선된 초거대AI 언어모델 개발 및 데이터 (RLHF) | 32,275 |
+| Tool-use pairs: `search` 5,006 (question-answer pairs over Korean Wikipedia passages, generated by DeepSeek) · `calc` 4,588 · `clock` 500 · no-tool contrast 175 | 10,269 |
 | Synthetic atomic-fact question-answer pairs (900 facts × 8 phrasings, generated by DeepSeek) | 7,200 |
 | Synthetic multi-turn (4,000 concatenated pairs + 908 follow-up turns generated by DeepSeek) | 4,908 |
-| Synthetic arithmetic question-answer pairs | 2,000 |
 | Synthetic identity pairs | 936 |
 
 ### Attribution
@@ -98,15 +130,25 @@ Supervised fine-tuning (47,319 pairs)
 This model was developed using the following datasets provided by AI Hub
 (https://aihub.or.kr):
 
+- 018.논문자료 요약 데이터
 - 029.대규모 구매도서 기반 한국어 말뭉치 데이터
 - 121.한국어 성능이 개선된 초거대AI 언어모델 개발 및 데이터
+
+It was also trained on 나무위키 (namu.wiki) text, licensed CC BY-NC-SA 2.0 KR,
+and on Wikipedia text, licensed CC BY-SA.
 
 No original data is included in this repository, and none is redistributed.
 
 ## License
 
-MIT for the model weights. The terms of the original training data remain with
-their respective providers.
+CC BY-NC-SA 4.0 for `sj-0.7.1simft.gguf`, because its training data includes
+나무위키 text under a NonCommercial-ShareAlike license. Non-commercial use only;
+derivatives must carry the same license.
+
+The earlier 11M releases (`sj-0.5.6simf.gguf`, `sj-0.5.1si.gguf`) did not use
+나무위키 and were published under MIT; they remain available under MIT.
+
+The terms of the original training data remain with their respective providers.
 
 ## Training history
 
