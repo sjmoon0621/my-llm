@@ -23,6 +23,23 @@ class GenerationCancelled(Exception):
     pass
 
 
+def checkpoint_tool_mode(ck, special, vocab_size):
+    """체크포인트 도구 규격을 검증한다. tool_mode가 없으면 기존 텍스트 주입 모델이다."""
+    mode = ck.get('tool_mode')
+    if mode is None:
+        return 'legacy'
+    if mode not in ('forced', 'auto'):
+        raise ValueError('알 수 없는 tool_mode: {}'.format(mode))
+    required = ('user', 'assistant', 'eot', 'tool', 'end', 'result')
+    for key in required:
+        value = special.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < vocab_size:
+            raise ValueError('도구 모델 특수 토큰이 없거나 범위를 벗어났다: ' + key)
+    if len({special[key] for key in required}) != len(required):
+        raise ValueError('도구 모델 특수 토큰 ID가 겹친다')
+    return mode
+
+
 class LM:
     def __init__(self, ckpt, device='cpu'):
         dev = device if (device == 'cpu' or torch.backends.mps.is_available()) else 'cpu'
@@ -42,10 +59,11 @@ class LM:
         special = ck.get('special') or {}
         for key in ('user', 'assistant', 'eot'):
             value = special.get(key)
-            if not isinstance(value, int) or not 0 <= value < cfg['vocab_size']:
+            if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < cfg['vocab_size']:
                 raise ValueError('필수 특수 토큰이 없거나 범위를 벗어났다: ' + key)
         if len({special['user'], special['assistant'], special['eot']}) != 3:
             raise ValueError('user/assistant/eot 토큰 ID가 겹친다')
+        tool_mode = checkpoint_tool_mode(ck, special, cfg['vocab_size'])
         if not isinstance(ck.get('model'), dict):
             raise ValueError('모델 state_dict가 없다')
         self.tok = BPE([tuple(m) for m in meta['merges']], list(meta['vocab']))
@@ -54,6 +72,7 @@ class LM:
         self.dev, self.cfg, self.ckpt = dev, cfg, ckpt
         self.block = cfg['block_size']
         self.special = special
+        self.tool_mode = tool_mode
         self.ban = self.tok.unk_ids
         self.n_params = sum(p.numel() for p in self.model.parameters())
         self.name = os.path.basename(os.path.dirname(os.path.abspath(ckpt)))
@@ -76,12 +95,15 @@ class LM:
 
     @torch.no_grad()
     def generate(self, ids, n=300, temp=0.7, top_k=50, rep=1.2, stop=None, allow=None,
-                 cancel_event=None):
+                 cancel_event=None, stop_state=None):
         """ids(프롬프트)에 이어 최대 n토큰. 토큰 id를 하나씩 yield. stop 토큰은 내보내지 않는다.
 
         allow: 이 호출 동안 허용할 토큰 id 집합 (None이면 전부). 문법 제약용.
         """
         m = self.model
+        if stop_state is not None:
+            stop_state.clear()
+            stop_state.update(token=None, exhausted=False)
         # <|user|>도 정지 토큰: 단일 턴만 배운 모델이 답 끝에 다음 user 턴을 이어 쓴다 (memory: multi-turn-sft-needed)
         stop = set(stop or [self.special.get('eot', 1), self.special.get('user', -1)])
         if not ids:
@@ -117,11 +139,16 @@ class LM:
             if cancel_event is not None and cancel_event.is_set():
                 raise GenerationCancelled()
             if nx in stop:
+                if stop_state is not None:
+                    stop_state['token'] = nx
                 break
             gen.append(nx)
             cur = torch.tensor([[nx]], device=self.dev)
             idx = torch.cat((idx, cur), 1)
             yield nx
+        else:
+            if stop_state is not None:
+                stop_state['exhausted'] = True
 
     def decode(self, ids):
         return self.tok.decode(ids).replace('<|endoftext|>', '')

@@ -11,7 +11,10 @@ harness/
     index.py    위키 ko → 300자 조각 검색 · 문단 ≤1,000자 반환 색인
     tools.py    calc · clock · search · 라우터(정규식 + BM25 문턱 + 질문 단서)
     gen.py      모델 로드 · KV 캐시 샘플링 · 생성 토큰만 페널티 · stop/UTF-8 스트리밍
-    loop.py     Session: 라우팅 → 도구 → 토큰 예산 → user 턴에 주입 → 생성 → 대화별 이력
+    loop.py     Session: legacy 텍스트 주입 · forced/auto 도구 토큰 · 문맥 예산 · 대화별 이력
+    decisions.py 교체형 분류기 계약 · 규칙 baseline · 로컬 HF 4분류기
+    decision_laya.py 선택적 Laya choice adapter (로컬 체크포인트 또는 agent 주입)
+    eval_decisions.py 한국어 JSONL로 분류기 비교 (정확도 · macro-F1 · 보류 · 지연)
     commands.py 생성·도구 설정 명령 (CLI·웹 직접 입력 공용)과 웹 기본 palette
     store.py    SQLite 저장소. 대화·메시지·도구 결과·요청 상태·설정
     server.py   웹 UI 서버 (http.server + SSE). 모델 관리 → 채팅·중지·복원
@@ -81,6 +84,75 @@ token ID, vocabulary와 state dict 기본 호환성을 검사한다. 새 체크�
 토큰 단위로 줄인다. 질문과 채팅 마커 자체가 남은 예산보다 크면 입력 앞부분을 조용히 버리지 않고 오류를
 돌려준다. `/n` 등 샘플링 명령은 유한값과 안전 범위를 검사한다.
 
-상태 (2026-09-18): **forced 모드만 구현**. 체크포인트에 tool 특수 토큰이 있어도 auto로 표시하거나
-실행하지 않는다. `gen.py`의 `allow`는 호출 전체 토큰 집합을 제한하는 훅일 뿐, 단계별 문법 제약 또는
-`도구 선택 → 인자 → 결과 → 답변` 프로토콜은 아직 구현되지 않았다.
+## 체크포인트와 도구 모드 (2026-09-23)
+
+체크포인트의 `tool_mode`로 실행 형식을 정한다. `forced`는 하네스가 도구를 선택하고, `auto`는
+모델의 호출을 해석한다. 값이 없는 기존 모델은 `legacy`로 기존 user 턴 지문 주입을 유지한다.
+도구 토큰만 있다고 새 프로토콜을 켜지는 않는다. 규격은 [TOOL_FORMAT.md](TOOL_FORMAT.md).
+
+이름과 인자는 `[tool] + encode(name) + encode(' ' + args) + [end]`로 분리한다.
+auto 호출은 허용된 도구 이름·인자·종료 토큰·64토큰 상한을 검증한 뒤 실행한다. 비활성화한 도구는
+실행하지 않는다. 한 턴 한 도구이며, 답변 단계에서 다시 도구를 호출하면 생성을 멈춘다.
+이 검증은 생성 후 호출 검사다. `allow` 훅을 이용한 단계별 문법 제약 디코딩은 아직 별도 과제다.
+
+도구 호출과 결과는 완료된 대화의 이력에 함께 복원하고 현재 모델의 토크나이저로 다시 인코딩한다.
+`/context`에는 도구 결과까지 포함한 실제 답변 입력을 표시한다. 기본 `keep_turns=0`은 유지한다.
+
+## 분류기 교체
+
+후보 비교·한국어 지원 근거·직접 학습할 경우의 설계는 [DECISION_MODELS.md](DECISION_MODELS.md).
+기본값은 기존 규칙이다. 외부 분류기는 forced/legacy 경로의 선택을 보조한다. auto의 도구 선택을
+덮어쓰지 않는다. 결과에는 라벨별 점수, 보류 여부, backend, 보정 여부를 남긴다.
+점수가 0~1이라고 실제 정답 확률이 되는 것은 아니며 기본 거절 임계값을 임의로 정하지 않는다.
+규칙 fallback이 일어나면 최종 `label`은 규칙 결과이고, `scores`와 `calibrated`는 원 분류기의
+관측값을 유지하며 `fallback: true`로 구분한다.
+
+앱 지원 폴더의 `config.json`에 다음 중 하나를 넣고 서버/앱을 다시 시작한다.
+HF는 **우리 네 라벨로 학습한** 체크포인트 전용이다. 사전학습 KoELECTRA나 NLI 모델을 그대로 넣으면
+라우팅 분류기로 사용할 수 없다. `id2label`은 `calc`, `clock`, `search`, `none`을 각각 한 번 포함해야 한다.
+
+```json
+{
+  "classifier": {
+    "backend": "hf",
+    "model_path": "/absolute/path/to/route-classifier",
+    "device": "cpu"
+  }
+}
+```
+
+Laya는 한국어를 다루는 multilingual 체크포인트를 별도로 준비한다. 영어 모델까지 같이 불러오는
+Laya Router를 사용하지 않는다. 로컬 폴더에는 `rl_agent_config.json`, `model.safetensors`,
+`encoder/`, `tokenizer/`가 모두 있어야 한다.
+
+```json
+{
+  "classifier": {
+    "backend": "laya",
+    "laya_path": "/absolute/path/to/laya-multilingual",
+    "device": "cpu"
+  }
+}
+```
+
+`min_confidence`, `min_margin`은 별도 평가로 정한 경우에만 추가한다. `fallback`의 기본값은 `rule`이다.
+분류기를 끄려면 `classifier` 항목을 지우거나 `null`로 설정한다.
+
+외부 패키지와 가중치는 자동 설치·다운로드하지 않는다. HF에는 `transformers`, Laya에는 `laya`가
+있는 개발 환경이 필요하다. **현재 기본 DMG 빌드는 이 외부 분류기 의존성을 포함하지 않는다.**
+후보가 확정되면 해당 런타임을 포함해 패키징해야 한다. 어댑터 계약은 대역 모델로 검증했고,
+공개 체크포인트의 한국어 품질·M1 속도·메모리는 아직 실측하지 않았다.
+Laya의 의존성 버전이 현재 SFT 환경과 다를 수 있으므로 첫 실측은 별도 평가 환경에서 진행하고,
+검증한 버전을 하네스 런타임에 고정하는 편이 좋다.
+
+```sh
+.venv/bin/python harness/src/eval_decisions.py harness/tests/fixtures/decision_smoke_ko.jsonl --backend rule
+.venv/bin/python harness/src/eval_decisions.py /path/to/heldout.jsonl --backend hf --model-path /path/to/classifier
+.venv/bin/python harness/src/eval_decisions.py /path/to/heldout.jsonl --backend laya --model-path /path/to/laya-multilingual
+```
+
+동봉 smoke 문항은 배선 확인용이다. 평가 CLI는 도구 실행 전의 의도 분류를 비교하며 BM25와 도구
+가용성 검사를 포함한 하네스 종단 정확도는 아니다. 첫 호출은 워밍업으로 따로 재고, backend 생성,
+워밍업, 둘을 합친 cold path, 이후 p50/p95를 구분한다. 최종 보류율과 규칙 fallback 비율도 따로
+출력하므로 fallback 뒤 보류율 0만 보고 모델이 모든 요청을 확신했다고 해석하면 안 된다. 실제 채택은
+별도 한국어 평가셋으로 판단한다.

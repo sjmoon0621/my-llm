@@ -253,6 +253,27 @@ class Store:
                 "WHERE r.conversation_id=? AND r.status='completed' AND u.id>=? ORDER BY u.id", (cid, boundary)).fetchall()
         return [(role, text) for r in rows for role, text in (('user', r['user_text']), ('assistant', r['assistant_text']))]
 
+    def context_records(self, conversation_id):
+        """완료된 턴과 도구 호출 원문. Session이 현재 모델 토크나이저로 다시 인코딩한다."""
+        cid = str(conversation_id)
+        with self.lock:
+            row = self.db.execute('SELECT context_start_id FROM conversations WHERE id=?', (cid,)).fetchone()
+            boundary = row['context_start_id'] if row else 0
+            rows = self.db.execute(
+                "SELECT r.id request_id,u.content user_text,a.content assistant_text FROM requests r "
+                'JOIN messages u ON u.id=r.user_message_id JOIN messages a ON a.id=r.assistant_message_id '
+                "WHERE r.conversation_id=? AND r.status='completed' AND u.id>=? ORDER BY u.id", (cid, boundary)).fetchall()
+            tools = self.db.execute(
+                'SELECT request_id,name,arg,result_json FROM tool_results '
+                "WHERE request_id IN (SELECT id FROM requests WHERE conversation_id=? AND status='completed') "
+                'ORDER BY request_id,position', (cid,)).fetchall()
+        by_request = {}
+        for item in tools:
+            by_request.setdefault(item['request_id'], dict(
+                name=item['name'], arg=item['arg'] or '', result=json.loads(item['result_json'])))
+        return [dict(user=item['user_text'], assistant=item['assistant_text'],
+                     tool=by_request.get(item['request_id'])) for item in rows]
+
     def conversation(self, conversation_id):
         cid = str(conversation_id)
         with self.lock:

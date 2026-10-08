@@ -48,6 +48,18 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.context_turns('c'), [('user', '새 질문'), ('assistant', '새 답')])
         self.assertEqual(self.store.conversation('c')['items'][3]['status'], 'interrupted')
 
+    def test_context_records_preserve_completed_tool_text_for_reencoding(self):
+        self.store.start_request('c', 'tool', '검색 질문')
+        self.store.add_tool('tool', 'search', '검색 질문',
+                            [{'title': '문서', 'text': '지문', 'score': 30.0}])
+        self.store.finish_request('tool', 'completed', '검색 답')
+        self.request('c', 'stopped-tool', '중단 질문', '부분 답', 'interrupted')
+        self.assertEqual(self.store.context_records('c'), [{
+            'user': '검색 질문', 'assistant': '검색 답',
+            'tool': {'name': 'search', 'arg': '검색 질문',
+                     'result': [{'title': '문서', 'text': '지문', 'score': 30.0}]},
+        }])
+
     def test_clear_conversation_persists_and_does_not_touch_other_data(self):
         self.store.set_settings({'temp': .9})
         self.store.create_conversation('clear-me', '유지할 제목')

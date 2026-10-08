@@ -37,4 +37,5 @@ def config():
                 index_dir=cfg.get('index_dir') or (dev_index if use_dev else os.path.join(SUPPORT, 'index')),
                 data_dir=cfg.get('data_dir') or SUPPORT,
                 db_path=cfg.get('db_path') or os.path.join(cfg.get('data_dir') or SUPPORT, 'harness.sqlite3'),
+                classifier=cfg.get('classifier'),
                 config_path=p)

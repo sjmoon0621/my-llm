@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 import _paths
 import commands
+from decisions import build_router
 from gen import GenerationCancelled, LM, Streamer
 from loop import Session
 from store import Store
@@ -69,7 +70,8 @@ def state():
         common = dict(ready=lm is not None, status=S['status'], loading=S['loading'],
                       load_error=S['load_error'], models=commands.models(models_dir),
                       models_dir=models_dir, index_dir=settings.get('index_dir') or S['cfg']['index_dir'],
-                      default_ckpt=settings.get('default_ckpt'), commands=commands.PALETTE_COMMANDS, mode='forced')
+                      default_ckpt=settings.get('default_ckpt'), commands=commands.PALETTE_COMMANDS,
+                      mode=sess.mode if sess is not None else None)
         if lm is None:
             return dict(common, model=None, ckpt=None, block=None,
                         tools=settings.get('tools') or DEFAULTS['tools'],
@@ -92,7 +94,7 @@ def _load_worker(ckpt, set_default=False):
                 search = Search(index_dir); search_note = None
             except FileNotFoundError as e:
                 search, search_note = None, str(e)
-            candidate_session = Session(candidate, search)
+            candidate_session = Session(candidate, search, router=build_router(S['cfg']))
             if S['stopping']:
                 return
             with S['generation_lock']:
@@ -356,7 +358,7 @@ class H(BaseHTTPRequestHandler):
                 with S['state_lock']:
                     sess, lm = S['sess'], S['lm']
                     execution = sess.execution_settings()
-                sess.set_history(cid, S['store'].context_turns(cid)); S['store'].set_running(rid)
+                sess.set_history(cid, S['store'].context_records(cid)); S['store'].set_running(rid)
                 streamer = Streamer(lm); generator = sess.step(msg.strip(), cid, task['event'], execution)
                 for event in generator:
                     if event[0] == 'tool':
@@ -376,7 +378,9 @@ class H(BaseHTTPRequestHandler):
                         _, final_text, n, sec = event; tail = streamer.finish()
                         if tail: text += tail; self.wfile.write(sse({'type':'delta','text':tail}))
                         last = sess.last_for(cid)
-                        meta = dict(prompt_tokens=last['prompt_tokens'], gen_tokens=n, sec=sec, ctx=commands.ctx(sess, lm, cid))
+                        meta = dict(prompt_tokens=last['prompt_tokens'], gen_tokens=n, sec=sec,
+                                    mode=last.get('mode'), decision=last.get('decision'),
+                                    ctx=commands.ctx(sess, lm, cid))
                         self.wfile.write(sse(dict(type='done',request_id=rid,status='completed',n=n,sec=round(sec,2),
                                                  prompt_tokens=last['prompt_tokens'],ctx=meta['ctx']))); self.wfile.flush()
                         S['store'].finish_request(rid, 'completed', final_text, meta=meta)

@@ -1,0 +1,16 @@
+{"text":"(17 + 5) * 3 계산해줘","label":"calc"}
+{"text":"144 / 12 값이 뭐야?","label":"calc"}
+{"text":"2^10을 계산해 줘","label":"calc"}
+{"text":"-8 + 13은 얼마야?","label":"calc"}
+{"text":"지금 몇 시야?","label":"clock"}
+{"text":"현재 날짜를 알려줘","label":"clock"}
+{"text":"오늘 무슨 요일이야?","label":"clock"}
+{"text":"지금 시각이 어떻게 돼?","label":"clock"}
+{"text":"광합성의 뜻을 설명해줘","label":"search"}
+{"text":"훈민정음은 언제 만들어졌어?","label":"search"}
+{"text":"대한민국의 수도는 어디야?","label":"search"}
+{"text":"상대성 이론이란 무엇이야?","label":"search"}
+{"text":"안녕, 반가워","label":"none"}
+{"text":"고마워!","label":"none"}
+{"text":"오늘 기분이 좋아","label":"none"}
+{"text":"재미있는 이야기를 해줘","label":"none"}

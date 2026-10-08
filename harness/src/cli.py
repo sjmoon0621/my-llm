@@ -10,6 +10,7 @@ import os
 import sys
 
 import _paths                                    # noqa: F401
+from decisions import build_router
 from gen import LM, Streamer
 from loop import Session
 from tools import Search
@@ -23,8 +24,15 @@ def show_tool(name, arg, result):
     if name is None:
         return
     if name == 'search':
-        t, x, s = result[0]
-        print(DIM + '  ⚙ search {:.1f} 《{}》 {}…'.format(s, t, x[:60].replace('\n', ' ')) + RST)
+        if result:
+            hit = result[0]
+            if isinstance(hit, dict):
+                t, x, s = hit.get('title', ''), hit.get('text', ''), hit.get('score', 0)
+            else:
+                t, x, s = hit
+            print(DIM + '  ⚙ search {:.1f} 《{}》 {}…'.format(s, t, x[:60].replace('\n', ' ')) + RST)
+        else:
+            print(DIM + '  ⚙ search → 결과 없음' + RST)
     else:
         print(DIM + '  ⚙ {} {} → {}'.format(name, arg, result) + RST)
 
@@ -52,7 +60,7 @@ def main():
     a = ap.parse_args()
     lm = LM(a.ckpt, a.device)
     search = None if a.no_search else Search()
-    sess = Session(lm, search)
+    sess = Session(lm, search, router=build_router(_paths.config()))
     print(lm.info())
     print(DIM + '도구: ' + ' · '.join(k for k, v in sess.tools.items() if v) + ' (모드 {}) · /help'.format(sess.mode) + RST)
     while True:

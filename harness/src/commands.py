@@ -73,9 +73,20 @@ def ctx(sess, lm, conversation_id=None):
         L['prompt_tokens'], L['gen_tokens'], block, L['turns_used'], L['tool'] or '없음')
     if ckpt:
         head += '\n체크포인트 ' + str(ckpt)
-    prompt_turns = L.get('prompt_turns') or [('user', L['user_turn'])]
-    shown = '\n\n'.join('[{}]\n{}'.format('사용자' if role == 'user' else '어시스턴트', text)
-                         for role, text in prompt_turns)
+    decision = L.get('decision')
+    if isinstance(decision, dict):
+        flags = [name for name in ('fallback', 'abstained') if decision.get(name)]
+        head += '\n분류 {} → {}{}'.format(
+            decision.get('backend') or 'unknown', decision.get('label') or 'unknown',
+            (' · ' + ', '.join(flags)) if flags else '')
+        if decision.get('reason'):
+            head += '\n분류 근거 ' + str(decision['reason'])
+    if L.get('prompt_display'):
+        shown = L['prompt_display']
+    else:
+        prompt_turns = L.get('prompt_turns') or [('user', L['user_turn'])]
+        shown = '\n\n'.join('[{}]\n{}'.format('사용자' if role == 'user' else '어시스턴트', text)
+                             for role, text in prompt_turns)
     return head + '\n── 마지막 요청의 실제 입력 ──\n' + shown
 
 
@@ -153,7 +164,7 @@ def apply(line, sess, lm, conversation_id=None):
         if not os.path.exists(p):
             return lm, '없음: {}'.format(p)
         lm = LM(p, lm.dev); sess.lm = lm
-        sess.mode = 'forced'
+        sess.mode = getattr(lm, 'tool_mode', None) or 'legacy'
         sess.gen['n'] = min(sess.gen['n'], lm.block - 2)
         sess._last.clear()
         return lm, lm.info()
