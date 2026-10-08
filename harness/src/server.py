@@ -217,6 +217,10 @@ class H(BaseHTTPRequestHandler):
                 ckpt = body.get('ckpt'); load_async(ckpt, bool(body.get('set_default')))
                 self._json({'accepted': True, 'status': 'loading', 'ckpt': os.path.abspath(os.path.expanduser(str(ckpt)))}, 202); return
             if path == '/api/import-local': self._json({'imported': S['store'].import_local(body.get('conversations'))}); return
+            if path == '/api/feedback':
+                saved = S['store'].set_feedback(body.get('request_id'), body.get('verdict'),
+                                                body.get('expected_tool'), body.get('note') or '')
+                self._json({'request_id': str(body.get('request_id')), 'feedback': saved}); return
             if path == '/api/cmd': self._command(body); return
             if path == '/api/chat': self._chat(body); return
             self._json({'error': 'not found'}, 404)
@@ -379,7 +383,7 @@ class H(BaseHTTPRequestHandler):
                         if tail: text += tail; self.wfile.write(sse({'type':'delta','text':tail}))
                         last = sess.last_for(cid)
                         meta = dict(prompt_tokens=last['prompt_tokens'], gen_tokens=n, sec=sec,
-                                    mode=last.get('mode'), decision=last.get('decision'),
+                                    mode=last.get('mode'), decision=last.get('decision'), ckpt=last.get('ckpt'),
                                     ctx=commands.ctx(sess, lm, cid))
                         self.wfile.write(sse(dict(type='done',request_id=rid,status='completed',n=n,sec=round(sec,2),
                                                  prompt_tokens=last['prompt_tokens'],ctx=meta['ctx']))); self.wfile.flush()

@@ -1,3 +1,5 @@
+import io
+import json
 import os
 import sys
 import tempfile
@@ -85,6 +87,28 @@ class ServerCommandTests(unittest.TestCase):
         created = self.command('/new')['obj']['conversation']
         self.assertNotEqual(created['id'], 'c')
         self.assertEqual(self.store.conversation('c')['items'], before)
+
+    def post(self, path, body):
+        raw = json.dumps(body).encode()
+        response = {}
+        handler = object.__new__(server.H)
+        handler.path, handler.headers, handler.rfile = path, {'Content-Length': str(len(raw))}, io.BytesIO(raw)
+        handler._json = lambda obj, code=200: response.update(obj=obj, code=code)
+        handler.do_POST()
+        return response
+
+    def test_feedback_endpoint_saves_and_rejects_without_a_model(self):
+        self.store.start_request('c', 'r', '질문')
+        self.store.finish_request('r', 'completed', '답')
+        saved = self.post('/api/feedback', {'request_id': 'r', 'verdict': 'route', 'expected_tool': 'clock'})
+        self.assertEqual(saved['code'], 200)
+        self.assertEqual(saved['obj']['feedback']['expected_tool'], 'clock')
+        self.assertEqual(self.store.conversation('c')['items'][1]['feedback']['verdict'], 'route')
+        rejected = self.post('/api/feedback', {'request_id': 'r', 'verdict': 'route'})
+        self.assertEqual(rejected['code'], 400)
+        self.assertIn('정답 도구', rejected['obj']['error'])
+        self.assertEqual(self.post('/api/feedback', {'request_id': 'nope', 'verdict': 'ok'})['code'], 400)
+        self.assertEqual(self.post('/api/feedback', {'request_id': 'r', 'verdict': None})['obj']['feedback'], None)
 
     def test_resume_rejects_ambiguous_title(self):
         self.store.create_conversation('one', '같은 제목')

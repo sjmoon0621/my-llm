@@ -1,4 +1,8 @@
+import contextlib
+import io
+import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -8,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'harness' / 'src'))
 
+import export_feedback
 from store import Store
 
 
@@ -159,6 +164,89 @@ class StoreTests(unittest.TestCase):
             self.store.resolve_conversation('같은 제목')
         with self.assertRaisesRegex(ValueError, '일치하는 대화'):
             self.store.resolve_conversation('없는 제목')
+
+
+class FeedbackTests(unittest.TestCase):
+    DECISION = {'label': 'search', 'scores': {'calc': 0, 'clock': 0, 'search': 1, 'none': 0},
+                'abstained': False, 'backend': 'rules', 'calibrated': False, 'fallback': False}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, 'state.sqlite3')
+        self.store = Store(self.path)
+        self.store.start_request('c', 'r', '광합성은 어디에서 일어나?')
+        self.store.add_tool('r', 'search', '광합성은 어디에서 일어나?',
+                            [{'title': '광합성', 'text': '잎의 엽록체에서 일어난다', 'score': 31.0}])
+        self.store.finish_request('r', 'completed', '뿌리에서 일어난다', meta={
+            'mode': 'forced', 'decision': self.DECISION, 'ckpt': '/models/run26/best.pt'})
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def bot(self):
+        return self.store.conversation('c')['items'][1]
+
+    def test_verdict_is_saved_updated_cleared_and_shown_on_the_answer(self):
+        self.assertIsNone(self.bot()['feedback'])
+        self.assertEqual(self.store.set_feedback('r', 'read')['verdict'], 'read')
+        self.store.close()
+        self.store = Store(self.path)
+        self.assertEqual(self.bot()['feedback']['verdict'], 'read')
+        saved = self.store.set_feedback('r', 'route', 'calc')
+        self.assertEqual((saved['verdict'], saved['expected_tool']), ('route', 'calc'))
+        self.assertEqual(self.bot()['feedback']['expected_tool'], 'calc')
+        self.assertIsNone(self.store.set_feedback('r', None))
+        self.assertIsNone(self.bot()['feedback'])
+
+    def test_invalid_verdicts_are_rejected_without_writing(self):
+        cases = [(('r', 'great'), ValueError), (('r', 'route'), ValueError), (('r', 'route', 'web'), ValueError),
+                 (('r', 'ok', 'calc'), ValueError), (('missing', 'ok'), KeyError)]
+        for args, error in cases:
+            with self.subTest(args=args), self.assertRaises(error):
+                self.store.set_feedback(*args)
+        self.store.start_request('c', 'stopped', '중단 질문')
+        self.store.finish_request('stopped', 'interrupted', '부분')
+        with self.assertRaisesRegex(ValueError, '완료된'):
+            self.store.set_feedback('stopped', 'read')
+        self.assertEqual(self.store.feedback_rows(), [])
+
+    def test_clearing_the_conversation_removes_its_verdicts(self):
+        self.store.set_feedback('r', 'retrieval')
+        self.store.clear_conversation('c')
+        self.assertEqual(self.store.feedback_rows(), [])
+
+    def test_database_created_before_feedback_table_is_migrated(self):
+        self.store.close()
+        raw = sqlite3.connect(self.path)
+        raw.executescript('DROP TABLE feedback; PRAGMA user_version=1;')
+        raw.close()
+        self.store = Store(self.path)
+        self.assertEqual(self.store.db.execute('PRAGMA user_version').fetchone()[0], 2)
+        self.assertEqual(self.bot()['text'], '뿌리에서 일어난다')
+        self.assertEqual(self.store.set_feedback('r', 'ok')['verdict'], 'ok')
+
+    def test_export_writes_one_jsonl_row_per_verdict_without_touching_live_requests(self):
+        self.store.set_feedback('r', 'route', 'none', note='상식은 외운 답이 낫다')
+        self.store.start_request('c', 'live', '생성 중')
+        self.store.set_running('live')
+        out = os.path.join(self.tmp.name, 'feedback.jsonl')
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(export_feedback.main(['--db', self.path, '--out', out]), 0)
+        rows = [json.loads(line) for line in Path(out).read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row['q'], '광합성은 어디에서 일어나?')
+        self.assertEqual(row['tool']['name'], 'search')
+        self.assertEqual(row['tool']['result'][0]['title'], '광합성')
+        self.assertEqual(row['answer'], '뿌리에서 일어난다')
+        self.assertEqual((row['verdict'], row['expected_tool']), ('route', 'none'))
+        self.assertEqual(row['decision']['label'], 'search')
+        self.assertEqual((row['mode'], row['ckpt']), ('forced', '/models/run26/best.pt'))
+        self.assertEqual(self.store.request_status('live'), 'running', 'export opens the DB read-only')
+        with contextlib.redirect_stderr(io.StringIO()):
+            export_feedback.main(['--db', self.path, '--out', out, '--verdict', 'read'])
+        self.assertEqual(Path(out).read_text(encoding='utf-8'), '')
 
 
 if __name__ == '__main__':

@@ -37,8 +37,47 @@ CREATE INDEX IF NOT EXISTS tools_request ON tool_results(request_id,position);
 CREATE TABLE IF NOT EXISTS settings(
   key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at REAL NOT NULL
 );
-PRAGMA user_version=1;
+CREATE TABLE IF NOT EXISTS feedback(
+  request_id TEXT PRIMARY KEY REFERENCES requests(id) ON DELETE CASCADE,
+  verdict TEXT NOT NULL CHECK(verdict IN ('ok','route','retrieval','read')),
+  expected_tool TEXT CHECK(expected_tool IS NULL OR expected_tool IN ('calc','clock','search','none')),
+  note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL
+);
+PRAGMA user_version=2;
 """
+
+# 답변 판정. 어느 단계에서 틀렸는지를 가른다 — 라우팅(도구 선택) · 검색(지문) · 읽기(지문은 맞는데 답이 틀림).
+VERDICTS = ('ok', 'route', 'retrieval', 'read')
+EXPECTED_TOOLS = ('calc', 'clock', 'search', 'none')
+
+
+def feedback_rows(db):
+    """판정된 답 전부 — 질문·도구 호출·결과·답·판단·판정. 분류기 학습·평가셋의 원천.
+
+    Store를 열면 진행 중 요청을 interrupted로 바꾸므로, 서버가 도는 중에 내보낼 때는
+    읽기 전용 연결(row_factory=sqlite3.Row)을 넘겨 쓴다.
+    """
+    rows = db.execute(
+        'SELECT f.*, r.conversation_id, r.created_at asked_at, u.content q, a.content answer, a.meta_json '
+        'FROM feedback f JOIN requests r ON r.id=f.request_id '
+        'JOIN messages u ON u.id=r.user_message_id JOIN messages a ON a.id=r.assistant_message_id '
+        'ORDER BY r.created_at').fetchall()
+    tools = db.execute(
+        'SELECT request_id,name,arg,result_json FROM tool_results '
+        'WHERE request_id IN (SELECT request_id FROM feedback) ORDER BY request_id,position').fetchall()
+    by_request = {}
+    for t in tools:
+        by_request.setdefault(t['request_id'], dict(name=t['name'], arg=t['arg'] or '',
+                                                    result=json.loads(t['result_json'])))
+    out = []
+    for r in rows:
+        meta = json.loads(r['meta_json'] or '{}')
+        out.append(dict(request_id=r['request_id'], conversation_id=r['conversation_id'], asked_at=r['asked_at'],
+                        q=r['q'], tool=by_request.get(r['request_id']), answer=r['answer'],
+                        ckpt=meta.get('ckpt'), mode=meta.get('mode'), decision=meta.get('decision'),
+                        verdict=r['verdict'], expected_tool=r['expected_tool'], note=r['note'],
+                        judged_at=r['updated_at']))
+    return out
 
 
 class Store:
@@ -282,6 +321,8 @@ class Store:
                 return None
             rows = self.db.execute('SELECT * FROM messages WHERE conversation_id=? ORDER BY id', (cid,)).fetchall()
             tools = self.db.execute('SELECT * FROM tool_results WHERE request_id IN (SELECT id FROM requests WHERE conversation_id=?) ORDER BY request_id,position', (cid,)).fetchall()
+            marks = {r['request_id']: self._feedback_dict(r) for r in self.db.execute(
+                'SELECT * FROM feedback WHERE request_id IN (SELECT id FROM requests WHERE conversation_id=?)', (cid,))}
         by_request = {}
         for t in tools:
             by_request.setdefault(t['request_id'], []).append(dict(name=t['name'], arg=t['arg'], result=json.loads(t['result_json'])))
@@ -294,8 +335,47 @@ class Store:
             else:
                 meta = json.loads(r['meta_json'] or '{}')
                 items.append(dict(type='bot', text=r['content'], status=r['status'], complete=r['status'] == 'completed',
-                                  request_id=r['request_id'], tools=by_request.get(r['request_id'], []), meta=meta))
+                                  request_id=r['request_id'], tools=by_request.get(r['request_id'], []), meta=meta,
+                                  feedback=marks.get(r['request_id'])))
         return dict(id=conv['id'], title=conv['title'], context_start_id=conv['context_start_id'], items=items)
+
+    @staticmethod
+    def _feedback_dict(row):
+        return dict(verdict=row['verdict'], expected_tool=row['expected_tool'], note=row['note'],
+                    updated_at=row['updated_at'])
+
+    def set_feedback(self, request_id, verdict, expected_tool=None, note=''):
+        """완료된 답에 판정을 남긴다. verdict=None이면 지운다. route는 정답 도구가 있어야 분류기 데이터가 된다."""
+        rid = str(request_id or '')
+        if verdict is not None and verdict not in VERDICTS:
+            raise ValueError('판정은 {} 중 하나여야 한다'.format('/'.join(VERDICTS)))
+        if verdict == 'route':
+            if expected_tool not in EXPECTED_TOOLS:
+                raise ValueError('라우팅 판정에는 정답 도구({})가 필요하다'.format('/'.join(EXPECTED_TOOLS)))
+        elif expected_tool is not None:
+            raise ValueError('정답 도구는 라우팅 판정에만 쓴다')
+        note = str(note or '')[:2000]
+        now = time.time()
+        with self.lock:
+            row = self.db.execute('SELECT status FROM requests WHERE id=?', (rid,)).fetchone()
+            if row is None:
+                raise KeyError('요청이 없다')
+            if row['status'] != 'completed':
+                raise ValueError('완료된 답에만 판정을 남길 수 있다')
+            if verdict is None:
+                self.db.execute('DELETE FROM feedback WHERE request_id=?', (rid,))
+            else:
+                self.db.execute(
+                    'INSERT INTO feedback(request_id,verdict,expected_tool,note,created_at,updated_at) VALUES(?,?,?,?,?,?) '
+                    'ON CONFLICT(request_id) DO UPDATE SET verdict=excluded.verdict,expected_tool=excluded.expected_tool,'
+                    'note=excluded.note,updated_at=excluded.updated_at', (rid, verdict, expected_tool, note, now, now))
+            self.db.commit()
+            saved = self.db.execute('SELECT * FROM feedback WHERE request_id=?', (rid,)).fetchone()
+        return self._feedback_dict(saved) if saved else None
+
+    def feedback_rows(self):
+        with self.lock:
+            return feedback_rows(self.db)
 
     def last_context(self, conversation_id):
         with self.lock:

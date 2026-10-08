@@ -166,6 +166,8 @@ async function defaultFetch(url, options = {}) {
   }
   if (url === '/api/cancel') return json({ok: true, status: 'cancelling'});
   if (url === '/api/import-local') return json({imported: body.conversations.length});
+  if (url === '/api/feedback') return json({request_id: body.request_id, feedback: body.verdict
+    ? {verdict: body.verdict, expected_tool: body.expected_tool, note: '', updated_at: 1} : null});
   if (url === '/api/models/config' || url === '/api/models/rescan') return json({state: server.state});
   if (url === '/api/models/load') return json({accepted: true, status: 'loading', ckpt: body.ckpt}, 202);
   if (url === '/api/cmd') {
@@ -352,6 +354,37 @@ async function main() {
   assert.equal(run('currentItems[1].text'), '한글🙂 응답');
   assert.equal(run('currentItems[1].status'), 'completed');
   assert.equal(elements.get('#context').textContent, 'prompt context');
+
+  run('var judgedItem=' + JSON.stringify({type: 'bot', text: '뿌리에서', status: 'completed', complete: true,
+    request_id: 'judge-me', tools: [{name: 'search', arg: '광합성', result: [{title: '광합성', text: '엽록체', score: 30}]}],
+    meta: {mode: 'forced', decision: {label: 'search', backend: 'rules', abstained: false, fallback: true}}, feedback: null}));
+  const judgedOuter = run('renderItem(judgedItem)');
+  const row = judgedOuter.children.find(child => child.classList.contains('judge'));
+  assert(row, 'completed answers get a judge row');
+  assert.equal(row.children.find(child => child.classList.contains('judge-decision')).textContent,
+    'forced · rules → 검색 · fallback', 'routing decision is visible next to the answer');
+  const verdict = name => row.children.find(child => child.dataset.verdict === name);
+  const feedbackPosts = () => server.requests.filter(request => request.url === '/api/feedback').map(request => request.body);
+  server.requests.length = 0;
+  verdict('read').onclick();
+  await tick();
+  assert.deepEqual(feedbackPosts(), [{request_id: 'judge-me', verdict: 'read', expected_tool: null}]);
+  assert.equal(run('judgedItem.feedback.verdict'), 'read');
+  assert(verdict('read').classList.contains('on'), 'saved verdict is highlighted');
+  verdict('read').onclick();
+  await tick();
+  assert.equal(feedbackPosts().at(-1).verdict, null, 'clicking the active verdict clears it');
+  assert.equal(run('judgedItem.feedback'), null);
+  verdict('route').onclick();
+  assert(row.classList.contains('picking'), 'routing verdict first asks for the correct tool');
+  assert.equal(feedbackPosts().length, 2, 'opening the tool picker does not save anything');
+  row.children.find(child => child.classList.contains('route-pick')).children.find(child => child.dataset.expected === 'none').onclick();
+  await tick();
+  assert.deepEqual(feedbackPosts().at(-1), {request_id: 'judge-me', verdict: 'route', expected_tool: 'none'});
+  assert(row.children.find(child => child.classList.contains('route-pick')).children.find(child => child.dataset.expected === 'none').classList.contains('on'));
+  const unfinished = run("renderItem({type:'bot',text:'부분',status:'interrupted',request_id:'stopped',tools:[],meta:{}})");
+  assert(!unfinished.children.some(child => child.classList.contains('judge')), 'interrupted answers cannot be judged');
+  assert(html.includes('font-size:12px;line-height:1.55;font-family:inherit'), 'passage text uses the body font, not monospace');
 
   server.state = {...readyState, ready: false, model: null, ckpt: null};
   run('applyState(' + JSON.stringify(server.state) + ')');
