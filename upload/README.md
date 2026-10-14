@@ -28,7 +28,6 @@ attention, training loop, and GGUF converter were all written by hand. This is a
 educational project, not a production model. It invents facts and can fall into
 repetition loops.
 
-- Live demo: http://49.50.140.57:3000 (still serves the previous 11M release, `sj-0.5.6simf`)
 - Author: Sungjin Moon, Seoul National University, Department of Physics & Astronomy, Physics
 - Contact: mongsil88@snu.ac.kr
 
