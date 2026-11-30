@@ -257,6 +257,21 @@ def main():
                         '스케줄을 안 어긋내고, 총 길이를 나중에 늘려도 된다')
     p.add_argument('--decay-frac', type=float, default=0.2,
                    help='wsd의 감쇠 구간 비율 (마지막 20%%)')
+    p.add_argument('--trav-block', type=int, default=0,
+                   help='데이터 순회와 val 창의 길이. 0이면 --block-size. 문맥만 늘려 --resume할 때(2048→4096) 옛 값을 주면 '
+                        '순회 위치가 그대로 이어지고 val도 같은 창으로 재 앞뒤를 비교할 수 있다 (notes/35)')
+    p.add_argument('--stop-at', type=int, default=0,
+                   help='이 스텝 직전에서 last.pt를 저장하고 멈춘다(다음 --resume이 이 스텝부터). 문맥·감쇠 데이터를 '
+                        '정확한 스텝에서 바꿀 때 쓴다. 0이면 없음')
+    p.add_argument('--trav-ptr', type=int, default=0,
+                   help='epoch 0 순회를 이 창 번호부터 시작. --init으로 체크포인트에서 갈라질 때 이미 본 데이터를 건너뛴다 '
+                        '(창 수 = 스텝 x batch-size x grad-accum). --resume이면 저장된 위치가 우선')
+    p.add_argument('--decay-shape', default='linear', choices=['linear', '1-sqrt'],
+                   help="wsd 감쇠 모양. r=감쇠 진행률(0~1)일 때 linear: 1-r, 1-sqrt: 1-sqrt(r). 끝 값은 --min-lr")
+    p.add_argument('--decay-data', default=None,
+                   help='감쇠 구간에 섞을 토큰 파일 (같은 토크나이저, uint16 .bin 또는 .npy). --decay-mix와 함께')
+    p.add_argument('--decay-mix', type=float, default=0.0,
+                   help='감쇠 구간 창 중 --decay-data에서 뽑는 비율 (0~1). 0이면 끝까지 원래 코퍼스만')
     p.add_argument('--save-minutes', type=float, default=0,
                    help='이 분마다 last.pt 저장 (eval 주기와 별개). Colab처럼 세션이 죽는 '
                         '환경용. 0이면 eval 때만')
@@ -291,6 +306,8 @@ def main():
                    help='출력층에 bias 사용 (기본 False — GGUF 무손실 변환을 위해)')
     # 훈련
     p.add_argument('--batch-size', type=int, default=48)
+    p.add_argument('--val-batch-size', type=int, default=0,
+                   help='val 한 번에 볼 창 수(×eval-iters). 0이면 --batch-size. GPU를 바꿔도 val 기준을 유지하려면 고정 (run28: 2)')
     p.add_argument('--grad-accum', type=int, default=1,
                    help='이 횟수만큼 순전파/역전파를 모아 옵티마이저를 한 번 밟는다. '
                         '실효 배치 = batch_size x block_size x grad_accum. '
@@ -383,8 +400,12 @@ def main():
     # val은 **매번 같은 구간**을 본다. 무작위로 뽑으면 모델이 나아져도 뽑기 운에
     # 따라 값이 오르내려, 개선폭이 그 노이즈보다 작아지는 순간 조기종료가 오탐한다.
     # (run22 실측: 연속 eval 간 변동폭 중앙값 0.042 — 후반 개선폭과 같은 크기다)
+    # 창 수는 학습 배치가 아니라 --val-batch-size로 정한다. 배치를 따르면 GPU를 바꿀 때 val 창이 달라져 값이 튄다
+    # (run28: Kaggle 배치 2 = 창 40개, Modal H100 배치 8 = 창 160개 → 같은 6,412 체크포인트가 2.982 vs 3.085).
+    _vb = a.val_batch_size or a.batch_size
+    _TB = a.trav_block or a.block_size
     _val_rng = np.random.default_rng(1234)
-    _val_ix = [_val_rng.integers(0, len(val_data) - a.block_size - 1, size=a.batch_size)
+    _val_ix = [_val_rng.integers(0, len(val_data) - _TB - 1, size=_vb)
                for _ in range(a.eval_iters)]
     _val_k = [0]
 
@@ -394,16 +415,101 @@ def main():
     # 순서를 섞어 순회하면 매 epoch 전부를 정확히 한 번씩 본다.
     # epoch마다 시작 오프셋을 무작위로 밀어 창 경계가 고정되지 않게 한다.
     # (epoch 번호, 창 포인터)를 last.pt에 저장해 --resume 시 이어간다.
-    _n_win = (len(train_data) - 1) // a.block_size - 1
+    _n_win = (len(train_data) - 1) // _TB - 1
     _trav = {'epoch': 0, 'ptr': 0, 'order': None, 'off': 0}
 
     def _new_epoch(ep):
         rng = np.random.default_rng(SEED_TRAV + ep)
         _trav['epoch'], _trav['ptr'] = ep, 0
-        _trav['off'] = int(rng.integers(0, a.block_size))
+        _trav['off'] = int(rng.integers(0, _TB))
         _trav['order'] = rng.permutation(_n_win)
 
+    if a.trav_ptr:
+        _new_epoch(0)
+        _trav['ptr'] = a.trav_ptr
+
+    # ── 감쇠 구간 데이터 섞기 (--decay-data, --decay-mix)
+    # 평평한 구간은 원래 순회 그대로 — 감쇠 시작 전까지는 이 블록이 아무 일도 안 한다.
+    # 감쇠 구간에서는 창 슬롯마다 어느 쪽에서 뽑을지 슬롯 번호로 정한다: floor((s+1)m) > floor(s·m)이면 고품질.
+    # 난수를 쓰지 않으니 비율이 정확히 m이고, 모든 rank가 같은 판단을 내리며, --resume 뒤에도 그대로 이어진다.
+    # 고품질 쪽도 겹치지 않는 창을 섞어 순회한다. 위치는 last.pt의 trav['hq']에 저장한다.
+    # 창 단위는 --trav-block이 아니라 문맥 길이다: 감쇠 파일은 문맥을 바꿀 때 같이 바뀌어 처음부터 순회하므로
+    # 2048 순회를 이을 필요가 없고, 2048 단위로 4096을 읽으면 창이 겹쳐 긴 글의 일부를 못 보고 일부는 두 번 본다.
+    _dec_start = int(a.max_iters * (1 - a.decay_frac))
+    _now = [0]
+    _hq = None
+    if a.decay_data and a.decay_mix > 0:
+        _hd = (np.load(a.decay_data, mmap_mode='r') if a.decay_data.endswith('.npy')
+               else np.memmap(a.decay_data, dtype=np.uint16, mode='r'))
+        _hq = {'data': _hd, 'n_win': (len(_hd) - 1) // a.block_size - 1,
+               'epoch': 0, 'ptr': 0, 'order': None, 'off': 0, 'slot': 0}
+        print("  감쇠 구간 데이터: {} · {:,} 토큰 · 비율 {:.0%} · step {}부터".format(
+            a.decay_data, len(_hd), a.decay_mix, _dec_start))
+
+    def _hq_epoch(ep):
+        rng = np.random.default_rng(SEED_TRAV + 100000 + ep)
+        _hq['epoch'], _hq['ptr'] = ep, 0
+        _hq['off'] = int(rng.integers(0, a.block_size))
+        _hq['order'] = rng.permutation(_hq['n_win'])
+
+    def _hq_key():
+        # 감쇠 파일 식별자 = 폴더/파일 이름. p1_tok/tokens_train.bin과 p2_tok/tokens_train.bin처럼 파일 이름이 같아도 구별된다.
+        return '/'.join(os.path.normpath(a.decay_data).split(os.sep)[-2:])
+
+    def _same_hq(saved, saved_block):
+        # 창 개수가 저장돼 있으면 그것도 맞아야 같은 파일(문맥 길이가 바뀌어도 다르게 본다).
+        # 옛 체크포인트(파일 이름만, 창 개수 없음)는 파일 이름만 비교한다.
+        if 'n_win' in saved and saved['n_win'] != _hq['n_win']:
+            return False
+        if saved.get('ptr', 0) >= _hq['n_win']:                   # 이 파일에는 없는 위치 — 다른 파일이다
+            return False
+        if 'n_win' not in saved and saved_block != a.block_size:  # 옛 형식: 문맥이 바뀌었으면 감쇠 파일도 바뀐 것
+            return False
+        path = saved.get('path')
+        if path is None:
+            return True
+        return path == _hq_key() if '/' in path else path == os.path.basename(a.decay_data)
+
+    def _trav_state():
+        st = {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}
+        if _hq is not None:
+            st['hq'] = {'epoch': _hq['epoch'], 'ptr': _hq['ptr'], 'slot': _hq['slot'],
+                        'path': _hq_key(), 'n_win': _hq['n_win']}
+        return st
+
+    def _mixed_windows():
+        """감쇠 구간: 이 rank 몫의 창을 [(토큰 배열, 시작 위치)]로. 모든 rank가 두 포인터를 같은 폭으로 민다."""
+        step = a.batch_size * world
+        if _trav['order'] is None or _trav['ptr'] + step > _n_win:
+            _new_epoch(_trav['epoch'] + (0 if _trav['order'] is None else 1))
+        if _hq['order'] is None or _hq['ptr'] + step > _hq['n_win']:
+            _hq_epoch(_hq['epoch'] + (0 if _hq['order'] is None else 1))
+        out = []
+        for g in range(step):
+            s = _hq['slot'] + g
+            if math.floor((s + 1) * a.decay_mix) > math.floor(s * a.decay_mix):
+                d, i = _hq['data'], int(_hq['order'][_hq['ptr']]) * a.block_size + _hq['off']
+                _hq['ptr'] += 1
+            else:
+                d, i = train_data, int(_trav['order'][_trav['ptr']]) * _TB + _trav['off']
+                _trav['ptr'] += 1
+            if rank * a.batch_size <= g < (rank + 1) * a.batch_size:
+                out.append((d, i))
+        _hq['slot'] += step
+        return out
+
+    def _win(d, i, L):
+        # 창 시작은 _TB 단위 순회에서 오고, 읽는 길이 L은 그보다 길 수 있다(4096 문맥 + 2048 순회).
+        # 그때 파일 끝을 넘지 않게 시작을 당긴다. L == _TB면 원래 범위 안이라 아무 일도 안 한다.
+        i = min(int(i), len(d) - L - 1)
+        return d[i:i + L], d[i + 1:i + L + 1]
+
     def get_batch(split):
+        if split == 'train' and _hq is not None and _now[0] >= _dec_start:
+            xy = [_win(d, i, a.block_size) for d, i in _mixed_windows()]
+            x = np.stack([u for u, _ in xy]).astype(np.int64)
+            y = np.stack([v for _, v in xy]).astype(np.int64)
+            return (torch.from_numpy(x).to(device), torch.from_numpy(y).to(device))
         if split == 'val':
             d, ix = val_data, _val_ix[_val_k[0] % len(_val_ix)]
             _val_k[0] += 1
@@ -418,9 +524,11 @@ def main():
             base_ = _trav['ptr'] + rank * a.batch_size     # rank r은 자기 조각만 읽는다
             w = _trav['order'][base_:base_ + a.batch_size]
             _trav['ptr'] += step
-            ix = w * a.block_size + _trav['off']
-        x = np.stack([d[i:i + a.block_size] for i in ix]).astype(np.int64)
-        y = np.stack([d[i + 1:i + a.block_size + 1] for i in ix]).astype(np.int64)
+            ix = w * _TB + _trav['off']
+        L = _TB if split == 'val' else a.block_size          # val은 문맥을 늘려도 같은 창 길이로 잰다
+        xy = [_win(d, i, L) for i in ix]
+        x = np.stack([u for u, _ in xy]).astype(np.int64)
+        y = np.stack([v for _, v in xy]).astype(np.int64)
         return (torch.from_numpy(x).to(device), torch.from_numpy(y).to(device))
 
     # ── 모델
@@ -483,13 +591,29 @@ def main():
         # optimizer.load_state_dict는 상태를 파라미터가 있는 장치로 알아서 옮긴다.
         ck = torch.load('{}/last.pt'.format(OUT), map_location='cpu',
                         weights_only=False)
-        model.load_state_dict(ck['model'])
+        # RoPE 표(freqs_cis)는 문맥 길이로 정해지는 버퍼라 빼고 읽는다 — 문맥을 늘려 재개해도(2048→4096)
+        # 가중치·옵티마이저는 그대로 이어진다. 그 밖에 하나라도 안 맞으면 멈춘다.
+        sd = {k: v for k, v in ck['model'].items() if 'freqs_cis' not in k}
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        if unexpected or any('freqs_cis' not in k for k in missing):
+            raise SystemExit("last.pt 가중치가 안 맞는다:\n  missing={}\n  unexpected={}".format(missing, unexpected))
+        if ck['cfg']['block_size'] != a.block_size:
+            print("  문맥 {} -> {} (RoPE 재계산, 옵티마이저·순회 유지)".format(ck['cfg']['block_size'], a.block_size))
         opt.load_state_dict(ck['optimizer'])
         start_iter, best = ck['iter'] + 1, ck['best_val']
         if ck.get('trav'):                              # 셔플 순회 위치 복원
             _new_epoch(ck['trav']['epoch']); _trav['ptr'] = ck['trav']['ptr']
             print("  순회 복원: epoch {} · 창 {:,}/{:,}".format(
                 _trav['epoch'], _trav['ptr'], _n_win))
+            same_hq = _hq is not None and bool(ck['trav'].get('hq')) and _same_hq(ck['trav']['hq'], ck['cfg']['block_size'])
+            if _hq is not None and ck['trav'].get('hq') and not same_hq:
+                print("  감쇠 데이터가 바뀜 ({} -> {}) — 새 파일은 처음부터 순회".format(
+                    ck['trav']['hq'].get('path'), _hq_key()))
+            if same_hq:
+                _hq_epoch(ck['trav']['hq']['epoch'])
+                _hq['ptr'], _hq['slot'] = ck['trav']['hq']['ptr'], ck['trav']['hq']['slot']
+                print("  감쇠 데이터 순회 복원: epoch {} · 창 {:,}/{:,}".format(
+                    _hq['epoch'], _hq['ptr'], _hq['n_win']))
         if a.reset_best:
             print("재개: step {}부터 (best 기준 재설정 — 옛 값 {:.4f} 버림)\n".format(
                 start_iter, best))
@@ -532,12 +656,13 @@ def main():
         if i < a.warmup:
             return a.lr * i / a.warmup
         if a.schedule == 'wsd':
-            # warmup → stable(평평) → decay(마지막 decay_frac 구간에서 선형 하강).
+            # warmup → stable(평평) → decay(마지막 decay_frac 구간에서 --decay-shape 모양으로 하강).
             # 평평한 구간이 길어서 --resume이나 max_iters 연장이 스케줄을 안 깨뜨린다.
-            dec_start = int(a.max_iters * (1 - a.decay_frac))
-            if i < dec_start:
+            if i < _dec_start:
                 return a.lr
-            r = (i - dec_start) / max(1, a.max_iters - dec_start)
+            r = (i - _dec_start) / max(1, a.max_iters - _dec_start)
+            if a.decay_shape == '1-sqrt':
+                return a.min_lr + (a.lr - a.min_lr) * (1 - math.sqrt(r))
             return a.lr + (a.min_lr - a.lr) * r
         r = (i - a.warmup) / max(1, a.max_iters - a.warmup)
         return a.min_lr + 0.5 * (a.lr - a.min_lr) * (1 + math.cos(math.pi * r))
@@ -604,7 +729,7 @@ def main():
                 torch.save({**base, 'model': model.state_dict(),
                             'optimizer': opt.state_dict(), 'iter': it,
                             'best_val': best,
-                            'trav': {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}},
+                            'trav': _trav_state()},
                            '{}/last.pt'.format(OUT))
                 if bad >= a.patience:
                     say("\n[early stop] val이 {}회 연속 개선 없음".format(a.patience))
@@ -621,6 +746,7 @@ def main():
         # 기울기 누적 — 미니배치 grad_accum개를 모아 한 번 밟는다.
         # loss를 1/grad_accum로 나누는 이유: backward()는 기울기를 **더한다**.
         # 나누지 않으면 실효 배치가 커진 게 아니라 학습률이 grad_accum배가 된 셈이 된다.
+        _now[0] = it
         opt.zero_grad(set_to_none=True)
         tot = torch.zeros((), device=device)        # 장치에서 누적 — 동기화는 스텝 끝에 한 번
         for m_ in range(accum_local):
@@ -650,14 +776,15 @@ def main():
         if master and a.save_minutes and time.time() - last_save > a.save_minutes * 60:
             torch.save({**base, 'model': model.state_dict(),
                         'optimizer': opt.state_dict(), 'iter': it, 'best_val': best,
-                        'trav': {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}},
+                        'trav': _trav_state()},
                        '{}/last.pt'.format(OUT))
             last_save = time.time()
-        if shared(bool(a.max_minutes) and time.time() - t0 > a.max_minutes * 60):
+        at_stop = bool(a.stop_at) and it + 1 >= a.stop_at        # 다음 --resume이 정확히 stop_at부터
+        if shared(at_stop or (bool(a.max_minutes) and time.time() - t0 > a.max_minutes * 60)):
             if master:
                 torch.save({**base, 'model': model.state_dict(),
                             'optimizer': opt.state_dict(), 'iter': it, 'best_val': best,
-                            'trav': {'epoch': _trav['epoch'], 'ptr': _trav['ptr']}},
+                            'trav': _trav_state()},
                            '{}/last.pt'.format(OUT))
             time_up = True
             break
@@ -674,13 +801,19 @@ def main():
     bar.close()
     mins = (time.time() - t0) / 60
     if ddp:
+        # destroy_process_group()은 **양쪽 rank가 같이** 불러야 끝난다. 한쪽만 부르면 상대가 끝내기를
+        # 기다리다 NCCL 워치독에 SIGABRT로 죽고 torchrun이 실패로 끝난다 (PyTorch 2.11 · T4x2 실측:
+        # dx_linear_1e1은 학습·저장을 정상으로 마친 뒤 rank1만 죽었다. run28은 노트북이 종료 코드를
+        # 안 봐서 드러나지 않았을 뿐, 세션마다 끝에서 8~20분을 이 대기로 버렸다).
+        # 아래 sample()은 DDP 래퍼가 아니라 원본 model을 쓰므로 여기서 닫아도 된다.
         dist.barrier()
+        dist.destroy_process_group()
         if not master:
-            dist.destroy_process_group()
             return
     if time_up:
-        say("시간 한도 {:.0f}분 · step {}에서 last.pt 저장 후 종료 (best val {:.4f}) · --resume으로 이어감".format(
-            a.max_minutes, it, best))
+        why = '--stop-at {}'.format(a.stop_at) if a.stop_at and it + 1 >= a.stop_at else '시간 한도 {:.0f}분'.format(a.max_minutes)
+        say("{} · step {}에서 last.pt 저장 후 종료 (best val {:.4f}) · --resume으로 이어감".format(
+            why, it, best))
         logf.close()
         return
     say("=" * 76)

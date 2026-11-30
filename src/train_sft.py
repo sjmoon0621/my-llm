@@ -34,6 +34,7 @@ SFT (Supervised Fine-Tuning) — 사전학습 모델에 "질문에 답하는 형
    128~511행만 새로 만들고 SFT 중에 학습시킨다.
 """
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -123,9 +124,19 @@ def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None, special=N
     **답하는 법**을 배워야 한다. 2턴째 질문도 마찬가지로 무시한다.
     """
     X, Y, skipped = [], [], 0
-    n_multi = n_tool = 0
+    n_multi = n_tool = n_sys = n_sys_drop = 0
     for p in pairs:
         ids, tgt = [], []
+        # system 지시(11-16 정제본 v2): [<|system|>] 지시문을 맨 앞에 붙이고 loss는 무시(질문과 같은 이유).
+        # v6는 <|system|>을 예약해 두었다. 예약 토큰이 없는 옛 토크나이저면 지시문을 버리고 센다.
+        sys_txt = (p.get('system') or '').strip()
+        if sys_txt:
+            if special and 'system' in special:
+                s = [special['system']] + tok.encode(sys_txt)
+                ids, tgt = list(s), [IGNORE] * len(s)
+                n_sys += 1
+            else:
+                n_sys_drop += 1
         if p.get('kind') == 'tool':
             # <|user|> q <|assistant|> <|tool|> name ␣args <|end|> <|result|> result <|end|> a <|endoftext|>
             #
@@ -143,11 +154,11 @@ def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None, special=N
             q, res, a = tok.encode(p['q']), tok.encode(p['result']), tok.encode(p['a'])
             nm = tok.encode(name)
             ar = (tok.encode(' ' + arg) if arg else []) + [t['end']]
-            ids = [uid] + q + [aid] + [t['tool']] + nm + ar + [t['result']] + res + [t['end']] + a + [eot]
+            ids += [uid] + q + [aid] + [t['tool']] + nm + ar + [t['result']] + res + [t['end']] + a + [eot]
             head = [t['tool']] + nm if tool_mode == 'auto' else [IGNORE] * (1 + len(nm))
             args = ar if (tool_mode == 'auto' or name == 'calc') else [IGNORE] * len(ar)
-            tgt = ([IGNORE] * (1 + len(q) + 1) + head + args
-                   + [IGNORE] * (1 + len(res) + 1) + a + [eot])
+            tgt += ([IGNORE] * (1 + len(q) + 1) + head + args
+                    + [IGNORE] * (1 + len(res) + 1) + a + [eot])
         else:
             ts = turns_of(p)
             n_multi += len(ts) > 1
@@ -166,9 +177,97 @@ def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None, special=N
         X.append(np.array(x + [eot] * pad, dtype=np.int32))
         Y.append(np.array(y + [IGNORE] * pad, dtype=np.int32))
     if verbose:
-        print("  {:,}개 사용 / {:,}개 제외 (block {} 초과) · 다중 턴 {:,}개 · 도구 {:,}개".format(
-            len(X), skipped, block, n_multi, n_tool))
+        print("  {:,}개 사용 / {:,}개 제외 (block {} 초과) · 다중 턴 {:,}개 · 도구 {:,}개 · system {:,}개".format(
+            len(X), skipped, block, n_multi, n_tool, n_sys))
+        if n_sys_drop:
+            print("  ⚠️ <|system|> 토큰이 없어 system 지시 {:,}개는 빼고 질문·답만 학습".format(n_sys_drop))
     return (np.stack(X), np.stack(Y)) if pad_to else (X, Y)
+
+
+def replay_windows(path, n_tokens, L, seed, vocab_size):
+    """사전학습 토큰 파일(uint16 .bin)에서 길이 L 창을 뽑아 (x, y)로 돌려준다. y는 전부 학습(마스크 없음).
+
+    replay(11-30): SFT 도중 사전학습 글을 조금 섞어 파국적 망각을 줄인다.
+    run32(2 epoch, replay 없음)는 KoBEST COPA 63.7→53.9, SentiNeg 70.8→49.4, ARC-Easy 45.5→32.7로
+    base보다 떨어졌다(notes/40 이후 벤치마크). 창은 한 번 뽑아 고정하고 SFT 쌍과 한 풀에서 섞는다.
+    창이 문서 경계(<|endoftext|>)를 넘어도 그대로 둔다 — 사전학습도 그렇게 했다.
+
+    ⚠️ (11-30 감사) 이 pool 방식은 토큰으로 20%를 넣어도 기울기로는 약 3%만 반영된다.
+    loss를 미니배치마다 평균내므로 행 하나의 몫이 토큰 수가 아니라 **행 수**를 따르고,
+    1024토큰 창은 행으로 2.5%뿐이다. v3(run33)가 이 방식이었다. 정확한 비율은 ReplayStream(--replay-mode stream).
+    """
+    mm = np.memmap(path, dtype=np.uint16, mode='r')
+    n_win = int(n_tokens // L)
+    if n_win == 0:
+        return [], []
+    rng = np.random.default_rng(seed)
+    offs = rng.integers(0, len(mm) - L - 1, size=n_win)
+    X, Y = [], []
+    for o in offs:
+        w = np.asarray(mm[o:o + L + 1], dtype=np.int32)
+        X.append(w[:-1].copy())
+        Y.append(w[1:].copy())
+    top = max(int(x.max()) for x in X)
+    assert top < vocab_size, 'replay 토큰 id {}가 vocab {} 밖 — 토크나이저가 다른 파일'.format(top, vocab_size)
+    return X, Y
+
+
+class ReplayStream:
+    """v4(11-30): replay를 SFT 풀에 섞지 않고 스텝마다 따로 뽑아 손실을 가중 합산한다.
+
+        L = (1 - w) · L_sft + w · L_replay        (w = --replay-weight, 기본 0.2)
+
+    왜 따로 뽑나 — pool 방식(replay_windows)과 '스텝 토큰 합으로 나누기' 둘 다 20%가 안 된다:
+
+        방식                               replay 기울기 몫 (v3 데이터, 창 1024)
+        pool + 미니배치 평균 (v3)          약 2.9%   ← 몫이 행 수를 따른다
+        pool + 스텝 토큰 합으로 나누기     약 7.3%   ← replay가 스텝의 11%에만 몰리고 스텝끼리 다시 같은 무게
+        stream + 가중 합산 (이것)          20% 고정   ← 모든 스텝에 replay가 같은 몫으로 들어간다
+
+    창 크기(--replay-len)와 행 수(--replay-batch)는 몫이 아니라 **표본 노이즈와 계산량**만 바꾼다.
+    SFT 쪽 계산(미니배치 평균, 길이 버킷팅)은 v3와 똑같이 둔다 — v3와 다른 점을 replay 하나로 만들려고.
+    SFT 토큰 합산 정규화는 v5로 따로 본다.
+
+    표본은 (seed, rank, it)에서 결정된다. 그래서 --resume으로 이어도 같은 스텝에 같은 창을 보고,
+    GPU마다 다른 창을 본다. 상태를 저장할 필요가 없다.
+    """
+
+    def __init__(self, path, L, n, seed, rank, vocab_size):
+        self.mm = np.memmap(path, dtype=np.uint16, mode='r')
+        self.L, self.n, self.seed, self.rank, self.vocab = L, n, seed, rank, vocab_size
+
+    def batch(self, it):
+        rng = np.random.default_rng([self.seed, self.rank, it])
+        offs = rng.integers(0, len(self.mm) - self.L - 1, size=self.n)
+        w = np.stack([np.asarray(self.mm[o:o + self.L + 1], dtype=np.int64) for o in offs])
+        assert int(w.max()) < self.vocab, 'replay 토큰 id {}가 vocab {} 밖 — 토크나이저가 다른 파일'.format(
+            int(w.max()), self.vocab)
+        return torch.from_numpy(w[:, :-1].copy()), torch.from_numpy(w[:, 1:].copy())
+
+
+def accumulate(net, loss_fn, next_sft, n_accum, sync_off, backward, replay=None, w=0.0):
+    """옵티마이저 한 스텝의 기울기를 쌓는다. (SFT 평균 loss, replay loss 또는 None)을 돌려준다.
+
+    SFT 미니배치 n_accum개는 각각 (1-w)/n_accum 무게로 backward한다. replay가 있으면 마지막에
+    w 무게로 한 번 더 backward한다. DDP 동기화(all-reduce)는 **마지막 backward 한 번**에서만:
+      replay 없음 → 마지막 SFT 미니배치 / replay 있음 → SFT는 전부 sync_off()(no_sync) 안에서, replay에서 sync.
+    DDP는 no_sync 동안 쌓인 기울기를 다음 동기 backward에서 한꺼번에 평균한다.
+    w=0, replay=None이면 v3까지의 루프와 같은 계산이다.
+    """
+    tot = 0.0
+    for k in range(n_accum):
+        xb, yb = next_sft()
+        quiet = replay is not None or k < n_accum - 1
+        with (sync_off() if quiet else contextlib.nullcontext()):
+            loss = loss_fn(xb, yb, net)
+            backward((1 - w) * loss / n_accum)
+        tot = tot + loss.detach() / n_accum
+    rl = None
+    if replay is not None:
+        rl = loss_fn(replay[0], replay[1], net)
+        backward(w * rl)
+        rl = rl.detach()
+    return tot, rl
 
 
 class PoolBatcher:
@@ -225,6 +324,13 @@ class PoolBatcher:
         T = max(len(self.X[i]) for i in ix)
         return -(-T // self.mult) * self.mult
 
+    def skip(self, n):
+        """이어 하기: 이미 본 배치 n개를 건너뛴다. 안 하면 epoch 앞부분을 두 번 보고 뒷부분을 못 본다."""
+        for _ in range(n):
+            if not self.queue:
+                self._refill()
+            self.queue.pop()
+
     def next(self):
         if not self.queue:
             self._refill()
@@ -251,6 +357,9 @@ def main():
                    help='미니배치를 이만큼 모아 옵티마이저를 한 번 밟는다. vocab 14,241부터는 '
                         'block 1024에서 배치 12가 OOM이라 6 x 2로 맞춘다 (train_gpt.py와 동일)')
     p.add_argument('--epochs', type=float, default=3.0)
+    p.add_argument('--grad-ckpt', action='store_true')
+    p.add_argument('--max-minutes', type=float, default=0)
+    p.add_argument('--time-check', type=int, default=50, help='이 스텝마다 시간 한도를 확인')
     p.add_argument('--lr', type=float, default=3e-5, help='사전학습의 1/10')
     p.add_argument('--min-lr', type=float, default=3e-6)
     p.add_argument('--warmup', type=int, default=100)
@@ -263,6 +372,15 @@ def main():
     p.add_argument('--pool-batches', type=int, default=50,
                    help='버킷팅 풀 크기(배치 단위). 클수록 패딩↓ 배치 내용 편향↑')
     p.add_argument('--patience', type=int, default=5)
+    p.add_argument('--replay', default='', help='사전학습 토큰 .bin(uint16). 주면 사전학습 글을 섞는다(망각 완화)')
+    p.add_argument('--replay-mode', default='pool', choices=['pool', 'stream'],
+                   help='pool = replay 창을 SFT 쌍과 한 풀에 섞음(v3, 실제 기울기 몫 약 3%%) / '
+                        'stream = 스텝마다 따로 뽑아 (1-w)·L_sft + w·L_replay (v4, ReplayStream)')
+    p.add_argument('--replay-frac', type=float, default=0.2, help='pool: 학습 토큰(loss 토큰) 중 replay 비율')
+    p.add_argument('--replay-weight', type=float, default=0.2, help='stream: 손실에서 replay 몫 w')
+    p.add_argument('--replay-batch', type=int, default=1, help='stream: 스텝·GPU당 replay 행 수')
+    p.add_argument('--replay-len', type=int, default=1024, help='replay 창 길이 (stream은 512 권장)')
+    p.add_argument('--snap-every', type=int, default=0, help='이 스텝마다 fp16 snap_N.pt 저장 (eval-interval의 배수로)')
     p.add_argument('--resume', action='store_true')
     p.add_argument('--progress', default='auto',
                    choices=['auto', 'bar', 'plain', 'off'])
@@ -279,9 +397,26 @@ def main():
                   'mps' if torch.backends.mps.is_available() else 'cpu')
     else:
         device = a.device
-    use_amp = (a.amp == 'on') or (a.amp == 'auto' and device == 'cuda')
+    # DDP (11-22): torchrun으로 띄우면 GPU마다 학습 데이터를 1/N씩 나눠 갖고 기울기를 평균한다.
+    #   스텝당 토큰은 N배, epoch당 스텝은 1/N → 같은 epoch를 N배 빨리. 평가·저장·출력은 rank 0만.
+    ddp = 'RANK' in os.environ and 'WORLD_SIZE' in os.environ
+    rank, world = 0, 1
+    if ddp:
+        import torch.distributed as dist
+        from torch.nn.parallel import DistributedDataParallel as DDP
+        gpu = torch.cuda.is_available()
+        dist.init_process_group('nccl' if gpu else 'gloo')     # gloo는 CPU 연기 시험용
+        rank, world = dist.get_rank(), dist.get_world_size()
+        local = int(os.environ.get('LOCAL_RANK', 0))
+        if gpu:
+            torch.cuda.set_device(local)
+        device = 'cuda:{}'.format(local) if gpu else 'cpu'
+    master = rank == 0
+    if not master:
+        a.progress = 'off'
+    use_amp = (a.amp == 'on') or (a.amp == 'auto' and device.startswith('cuda'))
     scaler = torch.amp.GradScaler('cuda') if use_amp else None
-    if device == 'cuda':
+    if device.startswith('cuda'):
         torch.backends.cuda.matmul.allow_tf32 = True
         print("CUDA: {} · AMP {}".format(torch.cuda.get_device_name(0), 'fp16' if use_amp else 'off'))
     OUT = 'runs/{}'.format(a.run)
@@ -314,6 +449,12 @@ def main():
             tok.stoi = {t: i for i, t in enumerate(tok.vocab)}
         print("  기존 특수 토큰 재사용 ({}={}, {}={}) — vocab {:,} 유지".format(
             USER, uid, ASSIST, aid, len(tok.vocab)))
+    elif USER in tok.stoi and ASSIST in tok.stoi:
+        # v6(bpe_v6_32k)는 특수 토큰 7개를 어휘 끝(32761~32767)에 예약한 채 사전학습했다.
+        # 이미 임베딩 자리가 있으니 늘리지 않고 그 id를 쓴다 (늘리면 32768부터 새 행이 생겨 예약 자리가 버려진다).
+        uid, aid = tok.stoi[USER], tok.stoi[ASSIST]
+        print("  예약된 특수 토큰 사용 ({}={}, {}={}) — vocab {:,} 유지".format(
+            USER, uid, ASSIST, aid, len(tok.vocab)))
     else:
         uid, aid = len(tok.vocab), len(tok.vocab) + 1
         tok.vocab = list(tok.vocab) + [USER, ASSIST]
@@ -325,6 +466,9 @@ def main():
     # ── 확장 ①-b: 도구 토큰 (데이터에 kind=tool이 있을 때만). <|tool|> <|result|> <|end|>
     #    <|user|>·<|assistant|>와 같은 규칙 — 뒤에 붙이고, 이미 있으면 재사용.
     special = {'user': uid, 'assistant': aid, 'eot': tok.eot_id}
+    for key, t in (('system', '<|system|>'), ('think', '<|think|>')):   # v6 예약분. 체크포인트에 id만 기록
+        if t in tok.stoi:
+            special[key] = tok.stoi[t]
     has_tool_data = any(json.loads(l).get('kind') == 'tool'
                         for path in a.data for l in open(path, encoding='utf-8') if l.strip())
     if has_tool_data:
@@ -336,6 +480,10 @@ def main():
                 tok.vocab = list(tok.vocab) + [TOOL, RESULT, END][:need]
                 tok.stoi = {t: i for i, t in enumerate(tok.vocab)}
             print("  기존 도구 토큰 재사용 (tool={}, result={}, end={})".format(sp['tool'], sp['result'], sp['end']))
+        elif all(t in tok.stoi for t in (TOOL, RESULT, END)):           # v6 예약분
+            special.update(tool=tok.stoi[TOOL], result=tok.stoi[RESULT], end=tok.stoi[END])
+            print("  예약된 도구 토큰 사용 (tool={}, result={}, end={})".format(
+                special['tool'], special['result'], special['end']))
         else:
             base_id = len(tok.vocab)
             special.update(tool=base_id, result=base_id + 1, end=base_id + 2)
@@ -344,6 +492,26 @@ def main():
             model = grow_vocab(model, 3)
             print("  도구 토큰 추가: vocab {:,} -> {:,}  ({}={}, {}={}, {}={})".format(
                 base_id, len(tok.vocab), TOOL, base_id, RESULT, base_id + 1, END, base_id + 2))
+
+    # ── 확장 ①-c: <|system|> (11-22). v6는 예약돼 있어 위에서 잡힌다. 옛 토크나이저(75M v5)는 없으므로
+    #    system 행이 있을 때만 맨 뒤에 붙인다(사용자·도구 토큰과 같은 규칙). 이미 SFT한 체크포인트면 그 id를 재사용.
+    has_system = any((json.loads(l).get('system') or '').strip()
+                     for path in a.data for l in open(path, encoding='utf-8') if l.strip())
+    if has_system and 'system' not in special:
+        sp = ck.get('special') or {}
+        if 'system' in sp:
+            special['system'] = sp['system']
+            need = sp['system'] + 1 - len(tok.vocab)
+            if need > 0:
+                tok.vocab = list(tok.vocab) + ['<|system|>']
+                tok.stoi = {t: i for i, t in enumerate(tok.vocab)}
+            print("  기존 system 토큰 재사용 ({})".format(sp['system']))
+        else:
+            special['system'] = len(tok.vocab)
+            tok.vocab = list(tok.vocab) + ['<|system|>']
+            tok.stoi = {t: i for i, t in enumerate(tok.vocab)}
+            model = grow_vocab(model, 1)
+            print("  system 토큰 추가: <|system|>={} · vocab {:,}".format(special['system'], len(tok.vocab)))
 
     # ── 확장 ②: 위치
     old_T = ck['cfg']['block_size']
@@ -375,10 +543,25 @@ def main():
         print("  출처 비중: {}".format(
             {k: "{:.2f}%".format(v / len(pairs) * 100) for k, v in c.most_common()}))
     val_pairs, train_pairs = pairs[:a.n_val], pairs[a.n_val:]
+    if world > 1:
+        train_pairs = train_pairs[rank::world]          # GPU마다 서로 다른 1/N
     Xtr, Ytr = build(train_pairs, tok, uid, aid, tok.eot_id, a.block_size,
                      pad_to=None if a.bucket else a.block_size, special=special, tool_mode=a.tool_mode)
     Xva, Yva = build(val_pairs, tok, uid, aid, tok.eot_id, a.block_size,
                      pad_to=a.block_size, verbose=False, special=special, tool_mode=a.tool_mode)   # val은 늘 고정
+    stream = None
+    if a.replay and a.replay_mode == 'stream':
+        stream = ReplayStream(a.replay, a.replay_len, a.replay_batch, 20261130, rank, len(tok.vocab))
+        print("  replay stream {} : 스텝·GPU당 {}×{}토큰 · L = {:.2f}·L_sft + {:.2f}·L_replay".format(
+            a.replay, a.replay_batch, a.replay_len, 1 - a.replay_weight, a.replay_weight))
+    elif a.replay:
+        assert a.bucket, '--replay는 길이 버킷팅(기본값)일 때만'
+        n_sft = sum(int((y != IGNORE).sum()) for y in Ytr)
+        want = a.replay_frac / (1 - a.replay_frac) * n_sft
+        RX, RY = replay_windows(a.replay, want, a.replay_len, seed=20261130 + rank, vocab_size=len(tok.vocab))
+        Xtr, Ytr = Xtr + RX, Ytr + RY
+        print("  replay {} : 창 {:,}개 × {} = {:,}토큰 (학습 토큰의 {:.0%})".format(
+            a.replay, len(RX), a.replay_len, len(RX) * a.replay_len, len(RX) * a.replay_len / max(1, n_sft + len(RX) * a.replay_len)))
     batcher = None
     if a.bucket:
         batcher = PoolBatcher(Xtr, Ytr, a.batch_size, tok.eot_id,
@@ -403,6 +586,10 @@ def main():
     steps_per_epoch = max(1, steps_per_epoch)
     max_iters = int(a.epochs * steps_per_epoch)
     max_iters = int(math.ceil(max_iters / a.eval_interval) * a.eval_interval)
+    if ddp:     # GPU마다 맡은 데이터 길이가 달라 스텝 수가 어긋나면 all-reduce에서 멈춘다 → 가장 작은 값으로 맞춘다
+        m = torch.tensor([max_iters], device=device)
+        dist.all_reduce(m, op=dist.ReduceOp.MIN)
+        max_iters = int(m.item())
     print("  {:,} 스텝 ({:.1f} epoch)\n".format(max_iters, max_iters / steps_per_epoch))
 
     # val은 매번 같은 표본을 본다 — 무작위로 뽑으면 조기종료가 노이즈에 오탐한다
@@ -410,6 +597,8 @@ def main():
     _val_rng = np.random.default_rng(1234)
     _val_ix = [_val_rng.integers(0, len(Xva), size=a.batch_size) for _ in range(a.eval_iters)]
     _val_k = [0]
+    # stream이면 평가 때 사전학습 글 loss도 잰다(망각 지표). 학습 표본(it < 1e9)과 겹치지 않는 고정 창.
+    _rep_eval = [stream.batch(10 ** 9 + k) for k in range(a.eval_iters)] if (stream and master) else []
 
     def get_batch(split):
         if split == 'train' and batcher is not None:
@@ -424,9 +613,22 @@ def main():
         return (torch.from_numpy(X[ix].astype(np.int64)).to(device),
                 torch.from_numpy(Y[ix].astype(np.int64)).to(device))
 
-    def loss_on(xb, yb):
+    if a.grad_ckpt:     # 11-23 400M·문맥 4096: 블록 활성값을 저장하지 않고 역전파 때 다시 계산(메모리↓, 시간 약 30%↑)
+        from torch.utils.checkpoint import checkpoint
+        for blk in model.blocks:
+            def wrap(orig):
+                def f(x, fc, cache=None, pos=0):
+                    if cache is None and torch.is_grad_enabled():
+                        return checkpoint(orig, x, fc, use_reentrant=False)
+                    return orig(x, fc, cache, pos)
+                return f
+            blk.forward = wrap(blk.forward)
+    net = (DDP(model, device_ids=[int(os.environ.get('LOCAL_RANK', 0))] if device.startswith('cuda') else None)
+           if ddp else model)
+
+    def loss_on(xb, yb, m=None):
         with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=use_amp):
-            logits, _ = model(xb)
+            logits, _ = (m or model)(xb)
         return F.cross_entropy(logits.float().view(-1, logits.size(-1)),
                                yb.view(-1), ignore_index=IGNORE)
 
@@ -438,10 +640,19 @@ def main():
 
     start_iter, best, bad = 0, 1e9, 0
     if a.resume and os.path.exists('{}/last.pt'.format(OUT)):
-        r = torch.load('{}/last.pt'.format(OUT), map_location=device, weights_only=False)
+        # CPU로 읽는다: GPU로 읽으면 모델+옵티마이저 사본(400M이면 약 4.7GB)이 GPU에 한 벌 더 남아
+        # 첫 역전파에서 OOM이 났다(11-28 T4 실측). opt.load_state_dict가 상태를 파라미터 장치로 옮긴다.
+        r = torch.load('{}/last.pt'.format(OUT), map_location='cpu', weights_only=False)
         model.load_state_dict(r['model']); opt.load_state_dict(r['optimizer'])
-        start_iter, best = r['iter'] + 1, r['best_val']
+        start_iter, best = r['iter'], r['best_val']      # last.pt는 그 스텝을 돌기 직전에 저장된다
+        if scaler is not None and r.get('scaler'):
+            scaler.load_state_dict(r['scaler'])
+        if batcher is not None:     # 평가의 train 표본은 rank 0만 뽑아 쓴다
+            batcher.skip(start_iter * a.grad_accum + (a.eval_iters * -(-start_iter // a.eval_interval) if master else 0))
         print("재개: step {}부터 (best {:.4f})\n".format(start_iter, best))
+        del r
+        if device.startswith('cuda'):
+            torch.cuda.empty_cache()
 
     print("모델 {:.2f}M · block {} · lr {} -> {} · {}".format(
         n_params / 1e6, a.block_size, a.lr, a.min_lr, device))
@@ -455,6 +666,8 @@ def main():
             for k in range(a.eval_iters):
                 L[k] = loss_on(*get_batch(s)).item()
             out[s] = L.mean().item()
+        if _rep_eval:
+            out['replay'] = sum(loss_on(x.to(device), y.to(device)).item() for x, y in _rep_eval) / len(_rep_eval)
         model.train()
         if device == 'mps':
             torch.mps.empty_cache()             # eval 배치(고정 1024)와 생성(가변 길이) 잔여물
@@ -486,53 +699,90 @@ def main():
     base = dict(cfg=cfg, chars_per_token=cpt,
                 tokenizer={'kind': 'bpe', 'merges': tok.merges, 'vocab': tok.vocab},
                 special=special, tool_mode=a.tool_mode if has_tool_data else None)
-    hist, t0, ema = [], time.time(), None
+    hist, t0, ema, rema = [], time.time(), None, None
     bar = Progress(max_iters, mode=a.progress)
     logf = open('{}/train.log'.format(OUT), 'a', encoding='utf-8')
 
     def say(t):
-        bar.write(t); logf.write(t + "\n"); logf.flush()
+        if master:
+            bar.write(t); logf.write(t + "\n"); logf.flush()
 
     say("# {} · {} · SFT · {:.2f}M · block {} · {:,}스텝".format(
         time.strftime("%Y-%m-%d %H:%M"), a.run, n_params / 1e6, a.block_size, max_iters))
 
     PROBE = "빛의 속도는 얼마인가요?"
+
+    def save_last(it):
+        torch.save({**base, 'model': model.state_dict(), 'optimizer': opt.state_dict(),
+                    'scaler': scaler.state_dict() if scaler is not None else None,
+                    'iter': it, 'best_val': best}, '{}/last.pt'.format(OUT))
+
+    def eval_and_save(it):
+        """rank 0만: 평가·샘플·저장. 조기종료면 1을 돌려준다."""
+        nonlocal best, bad
+        L = evaluate()
+        hist.append((it, L['train'], L['val']))
+        say("\nstep {:>5}  train {:.4f}  val {:.4f}  격차 {:+.4f}{}  {:.1f}분".format(
+            it, L['train'], L['val'], L['val'] - L['train'],
+            "  replay {:.4f}".format(L['replay']) if 'replay' in L else '', (time.time() - t0) / 60))
+        say("  Q: {}\n  A: {}".format(PROBE, repr(answer(PROBE))))
+        if L['val'] < best:
+            best, bad = L['val'], 0
+            torch.save({**base, 'model': model.state_dict(), 'val': best, 'iter': it},
+                       '{}/best.pt'.format(OUT))
+        else:
+            bad += 1
+        save_last(it)
+        if a.snap_every and it and it % a.snap_every == 0:
+            # 체크포인트를 val 최저가 아니라 벤치마크·기출로 고르려고 중간 가중치를 남긴다(11-30).
+            # fp16으로 저장(0.8GB) — Kaggle 출력 20GB 안에 last.pt(4.75GB)와 함께 들어가게.
+            torch.save({**base, 'model': {k: v.half() for k, v in model.state_dict().items()}, 'iter': it},
+                       '{}/snap_{}.pt'.format(OUT, it))
+        if bad:
+            if bad >= a.patience:
+                say("\n[early stop] val {}회 연속 개선 없음".format(a.patience))
+                return 1
+        return 0
+
     for it in range(start_iter, max_iters + 1):
         lr = lr_at(it)
         for g in opt.param_groups:
             g['lr'] = lr
 
         if it % a.eval_interval == 0:
-            L = evaluate()
-            hist.append((it, L['train'], L['val']))
-            say("\nstep {:>5}  train {:.4f}  val {:.4f}  격차 {:+.4f}  {:.1f}분".format(
-                it, L['train'], L['val'], L['val'] - L['train'], (time.time() - t0) / 60))
-            say("  Q: {}\n  A: {}".format(PROBE, repr(answer(PROBE))))
-            torch.save({**base, 'model': model.state_dict(), 'optimizer': opt.state_dict(),
-                        'iter': it, 'best_val': best}, '{}/last.pt'.format(OUT))
-            if L['val'] < best:
-                best, bad = L['val'], 0
-                torch.save({**base, 'model': model.state_dict(), 'val': best, 'iter': it},
-                           '{}/best.pt'.format(OUT))
-            else:
-                bad += 1
-                if bad >= a.patience:
-                    say("\n[early stop] val {}회 연속 개선 없음".format(a.patience))
-                    break
+            stop = torch.zeros((), device=device)
+            if master:
+                stop += eval_and_save(it)
+            if ddp:
+                dist.broadcast(stop, 0)          # 조기종료를 모든 GPU가 같이 (안 그러면 all-reduce에서 멈춤)
+            if stop.item():
+                break
 
         if it >= max_iters:
+            if master:
+                torch.save({**base, 'model': model.state_dict(), 'iter': it}, '{}/final.pt'.format(OUT))
             break
-        # 기울기 누적 — loss를 1/grad_accum로 나눠 더한다 (backward는 기울기를 누적하므로)
+        if a.max_minutes and it > start_iter and it % a.time_check == 0:
+            over = torch.zeros((), device=device)
+            if master and (time.time() - t0) / 60 > a.max_minutes:
+                over += 1
+            if ddp:
+                dist.broadcast(over, 0)
+            if over.item():
+                if master:
+                    save_last(it)
+                    say("\n[시간 한도] {}분 · step {}에서 last.pt 저장 후 멈춤 (--resume으로 이어감)".format(a.max_minutes, it))
+                break
+        # 기울기 누적 — accumulate() 참고. DDP all-reduce는 스텝의 마지막 backward 한 번.
         opt.zero_grad(set_to_none=True)
-        tot = torch.zeros((), device=device)
-        for _ in range(a.grad_accum):
-            xb, yb = get_batch('train')
-            loss = loss_on(xb, yb)
-            if use_amp:
-                scaler.scale(loss / a.grad_accum).backward()
-            else:
-                (loss / a.grad_accum).backward()
-            tot += loss.detach() / a.grad_accum
+        rep = None
+        if stream is not None:
+            xr, yr = stream.batch(it)
+            rep = (xr.to(device), yr.to(device))
+        tot, rl = accumulate(net, loss_on, lambda: get_batch('train'), a.grad_accum,
+                             net.no_sync if ddp else contextlib.nullcontext,
+                             (lambda l: scaler.scale(l).backward()) if use_amp else (lambda l: l.backward()),
+                             replay=rep, w=a.replay_weight if stream is not None else 0.0)
         if use_amp:
             scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -542,6 +792,9 @@ def main():
             opt.step()
         tot = tot.item()
         ema = tot if ema is None else 0.98 * ema + 0.02 * tot
+        if rl is not None:
+            rl = rl.item()
+            rema = rl if rema is None else 0.98 * rema + 0.02 * rl
         # MPS 캐싱 할당자는 텐서 모양이 바뀔 때마다 블록을 새로 잡고 옛것을 잘 재활용
         # 못 한다. 길이 버킷팅처럼 모양이 계속 바뀌면 캐시가 물리 메모리를 넘어
         # 스왑에 빠진다 (run24 실측: 22M 모델이 GPU 17GB, 2.7 -> 77 s/step).
@@ -549,16 +802,20 @@ def main():
         if device == 'mps' and (it + 1) % 50 == 0:
             torch.mps.empty_cache()
         bar.update(it + 1, loss="{:.3f}".format(ema), lr="{:.1e}".format(lr),
-                   ep="{:.2f}".format((it + 1) / steps_per_epoch))
+                   ep="{:.2f}".format((it + 1) / steps_per_epoch),
+                   **({'rep': "{:.3f}".format(rema)} if rema is not None else {}))
 
     bar.close()
-    say("=" * 76)
-    say("완료 · best val {:.4f} · {:.1f}분".format(best, (time.time() - t0) / 60))
-    say("\n=== 질문 응답 ===")
-    for q in ["빛의 속도는 얼마인가요?", "블랙홀이 무엇인가요?",
-              "한국의 수도는 어디야?", "물리학이 다른 학문과 어떻게 다른가요?"]:
-        say("\nQ: {}\nA: {}".format(q, answer(q, 200)))
-    logf.close()
+    if master:
+        say("=" * 76)
+        say("완료 · best val {:.4f} · {:.1f}분".format(best, (time.time() - t0) / 60))
+        say("\n=== 질문 응답 ===")
+        for q in ["빛의 속도는 얼마인가요?", "블랙홀이 무엇인가요?",
+                  "한국의 수도는 어디야?", "물리학이 다른 학문과 어떻게 다른가요?"]:
+            say("\nQ: {}\nA: {}".format(q, answer(q, 200)))
+        logf.close()
+    if ddp:
+        dist.destroy_process_group()
 
 
 if __name__ == '__main__':

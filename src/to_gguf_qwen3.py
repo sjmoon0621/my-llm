@@ -28,6 +28,7 @@ gguf_tokenizer_check.build_byte_level은 우리 토큰을 GPT-2 바이트 표현
 글자는 바이트로 안 쪼갠다) — 그 바이트 토큰 자리는 도달 불가능한 자리표시로 남긴다.
 """
 import argparse
+import json
 import os
 import sys
 
@@ -38,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bpe import BPE, BYTE_TOK                                  # noqa: E402
 from gguf_tokenizer_check import BE, to_bytes_repr             # noqa: E402
 
-SPECIAL_NAMES = ('user', 'assistant', 'tool', 'result', 'end')
+SPECIAL_NAMES = ('user', 'assistant', 'system', 'think', 'tool', 'result', 'end')
 
 
 def neox_perm(hd):
@@ -154,6 +155,8 @@ def main():
     ap.add_argument('--name', required=True)
     ap.add_argument('--out')
     ap.add_argument('--pre', default='gpt-2')
+    ap.add_argument('--quant', default='f32', choices=['f32', 'f16', 'q8_0'])
+    ap.add_argument('--meta', action='store_true', help='하네스 GGUF 엔진용 <이름>.meta.json (토크나이저·특수 토큰·cfg)도 쓴다')
     a = ap.parse_args()
     import gguf
     from model_v2 import GPTv2
@@ -204,7 +207,8 @@ def main():
     w.add_value_length(C // H)
     w.add_layer_norm_rms_eps(1e-6)
     w.add_rope_freq_base(10000.0)
-    w.add_file_type(gguf.LlamaFileType.ALL_F32)
+    w.add_file_type({'f32': gguf.LlamaFileType.ALL_F32, 'f16': gguf.LlamaFileType.MOSTLY_F16,
+                     'q8_0': gguf.LlamaFileType.MOSTLY_Q8_0}[a.quant])
     w.add_tokenizer_model('gpt2')
     w.add_tokenizer_pre(a.pre)
     w.add_token_list(tokens)
@@ -219,10 +223,20 @@ def main():
     w.add_add_bos_token(False)
     w.add_add_eos_token(False)
     for name, ten in t.items():
-        w.add_tensor(name, ten.contiguous().to(torch.float32).numpy())
+        arr = ten.contiguous().to(torch.float32).numpy()
+        if a.quant == 'f32' or arr.ndim < 2:        # 정규화 가중치(1차원)는 양자화하지 않는다
+            w.add_tensor(name, arr)
+        else:
+            qt = {'f16': gguf.GGMLQuantizationType.F16, 'q8_0': gguf.GGMLQuantizationType.Q8_0}[a.quant]
+            w.add_tensor(name, gguf.quants.quantize(arr, qt), raw_dtype=qt)
     w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
     print('-> {} ({:.1f} MB)'.format(out_path, os.path.getsize(out_path) / 1e6))
 
+    if a.meta:
+        with open(os.path.splitext(out_path)[0] + '.meta.json', 'w', encoding='utf-8') as f:
+            json.dump({'cfg': cfg, 'special': sp, 'tool_mode': ck.get('tool_mode'), 'iter': ck.get('iter'), 'val': ck.get('val'),
+                       'n_vocab_gguf': len(tokens), 'n_params': sum(v.numel() for v in sd.values()),
+                       'tokenizer': {'kind': 'bpe', 'merges': [list(x) for x in m['merges']], 'vocab': list(m['vocab'])}}, f, ensure_ascii=False)
     mf = os.path.join(os.path.dirname(out_path) or '.', 'Modelfile')
     with open(mf, 'w', encoding='utf-8') as f:
         f.write('FROM ./{}\n'.format(os.path.basename(out_path)))

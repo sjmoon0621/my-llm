@@ -42,7 +42,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 from bpe import BPE                                            # noqa: E402
 
 DST = "data/sft/identity_pairs.jsonl"
-TOKENIZER = "data/tokenizer/bpe_v2.json"
+TOKENIZER = "data/tokenizer/bpe_v6_32k.json"   # run28(400M)부터 v6. 이전 런은 bpe_v2
 # ⚠️ 노출 횟수 설계 — **비중이 아니라 "고유 쌍당 몇 번 보는가"가 결정한다**
 #
 #     노출 = (데이터셋 내 사본 수) x (epoch 수)      <- 두 축의 곱
@@ -59,7 +59,7 @@ TARGET = 117 * 8
 SEED = 1337
 
 MAKER = "서울대학교 물리천문학부 문성진"
-NAME = "SJ-0.7.1"           # ⚠️ SFT 새로 돌릴 때마다 갱신 (memory: identity-version-before-sft)
+NAME = "SJ-Ko"              # 2026-10-31 주인님 결정: 버전 번호 대신 공통 이름. 기준 문장은 A_SELF[0]
 
 # ── 질문 (유형별)
 Q_NAME = [
@@ -86,14 +86,14 @@ Q_MAKER = [
 
 # ── 답변 (유형별로 초점이 다르다)
 A_SELF = [
-    "저는 {maker}이 만든 {name}입니다.",
-    "{name}입니다. {maker}이 만들었습니다.",
-    "저는 {name}이라고 합니다. {maker}이 만든 언어모델입니다.",
+    "저는 {maker}이 만든 소형 언어모델 {name}입니다.",
+    "{name}입니다. {maker}이 만든 소형 언어모델입니다.",
+    "저는 {name}라고 합니다. {maker}이 만든 소형 언어모델이에요.",
 ]
 A_MAKER = [
     "{maker}이 저를 만들었습니다.",
     "저를 만든 사람은 {maker}입니다.",
-    "{maker}이 만든 {name}입니다.",
+    "{maker}이 만든 소형 언어모델 {name}입니다.",
 ]
 
 GROUPS = [(Q_NAME, A_SELF), (Q_WHO, A_SELF), (Q_MODEL, A_SELF), (Q_MAKER, A_MAKER)]
