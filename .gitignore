@@ -34,3 +34,4 @@ visualize/out/
 # ── 하네스 앱 빌드 산출물
 harness/build/
 harness/dist/
+.dori/
