@@ -1,0 +1,23 @@
+{
+ "id": "sjmoon0621/sft-eval-400m-32",
+ "title": "sft-eval-400m-32",
+ "code_file": "sft-eval-400m-32.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": true,
+ "keywords": [
+  "gpu"
+ ],
+ "dataset_sources": [
+  "sjmoon0621/sft-eval-400m"
+ ],
+ "kernel_sources": [
+  "sjmoon0621/sft-v2-400m-2ep-b"
+ ],
+ "competition_sources": [],
+ "model_sources": [],
+ "machine_shape": "NvidiaTeslaT4"
+}

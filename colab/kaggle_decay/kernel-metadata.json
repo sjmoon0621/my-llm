@@ -1,0 +1,22 @@
+{
+ "id": "sjmoon0621/decay-exp-75m",
+ "title": "decay-exp-75m",
+ "code_file": "decay-exp-75m.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": true,
+ "keywords": [
+  "gpu"
+ ],
+ "dataset_sources": [
+  "sjmoon0621/my-llm-v5",
+  "sjmoon0621/decay-exp-code"
+ ],
+ "kernel_sources": [],
+ "competition_sources": [],
+ "model_sources": [],
+ "machine_shape": "NvidiaTeslaT4"
+}

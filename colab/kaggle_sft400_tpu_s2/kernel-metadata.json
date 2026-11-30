@@ -1,0 +1,20 @@
+{
+ "id": "sjmoon0621/sft400-tpu-2ep-s2",
+ "title": "sft400-tpu-2ep-s2",
+ "code_file": "sft400-tpu-2ep-s2.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": false,
+ "enable_tpu": true,
+ "enable_internet": true,
+ "machine_shape": "TpuV5E8",
+ "dataset_sources": [
+  "sjmoon0621/sft-v2-400m"
+ ],
+ "kernel_sources": [
+  "sjmoon0621/sft400-tpu-2ep-s1"
+ ],
+ "competition_sources": [],
+ "model_sources": []
+}

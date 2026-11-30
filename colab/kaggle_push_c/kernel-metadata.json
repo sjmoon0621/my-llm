@@ -1,0 +1,26 @@
+{
+ "id": "sjmoon0621/run28-ctx4096",
+ "title": "run28-ctx4096",
+ "code_file": "run28-ctx4096.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": true,
+ "keywords": [
+  "gpu"
+ ],
+ "dataset_sources": [
+  "sjmoon0621/my-llm-v6",
+  "sjmoon0621/run28-decay-code",
+  "sjmoon0621/run28-decay-p1",
+  "sjmoon0621/run28-decay-p2"
+ ],
+ "kernel_sources": [
+  "sjmoon0621/400m-pre-training-2"
+ ],
+ "competition_sources": [],
+ "model_sources": [],
+ "machine_shape": "NvidiaTeslaT4"
+}
