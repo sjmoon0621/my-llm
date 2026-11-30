@@ -8,9 +8,12 @@ serve.py의 generate()를 하네스용으로 다시 쓴 것. 달라진 점:
 페널티는 **생성한 토큰만** 깎는다. 프롬프트(지문)까지 깎으면 지문의 답을 못 베껴 와서 RAG가 죽는다
 (run24 실측, serve.py 주석). CTRL 방식: 음수 logit은 곱하고 양수는 나눈다.
 """
+import atexit
 import codecs
+import json
 import os
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -41,6 +44,12 @@ def checkpoint_tool_mode(ck, special, vocab_size):
 
 
 class LM:
+    """LM(경로, 장치). 경로가 .gguf면 llama.cpp 엔진(GGUFLM)으로 만들어진다 — 호출부는 구분하지 않는다."""
+    def __new__(cls, ckpt=None, *args, **kwargs):
+        if cls is LM and str(ckpt).endswith('.gguf'):
+            cls = GGUFLM
+        return super().__new__(cls)
+
     def __init__(self, ckpt, device='cpu'):
         dev = device if (device == 'cpu' or torch.backends.mps.is_available()) else 'cpu'
         ck = torch.load(ckpt, map_location=dev, weights_only=False)
@@ -69,7 +78,7 @@ class LM:
         self.tok = BPE([tuple(m) for m in meta['merges']], list(meta['vocab']))
         self.model = GPTv2(cfg, drop=0.0).to(dev)
         self.model.load_state_dict(ck['model']); self.model.eval()
-        self.dev, self.cfg, self.ckpt = dev, cfg, ckpt
+        self.dev, self.tdev, self.cfg, self.ckpt = dev, dev, cfg, ckpt
         self.block = cfg['block_size']
         self.special = special
         self.tool_mode = tool_mode
@@ -81,6 +90,15 @@ class LM:
         c = self.cfg
         return "{} · {:.1f}M · {}층 {}차원 · vocab {:,} · 문맥 {} · {}".format(
             self.name, self.n_params / 1e6, c['n_layer'], c['n_embd'], c['vocab_size'], self.block, self.dev)
+
+    def _start(self):
+        return {'caches': self.model.empty_cache(), 'pos': 0}
+
+    def _step(self, st, ids):
+        """토큰 ids를 이어 넣고 마지막 자리의 logits(1차원 float)를 돌려준다."""
+        logits, st['caches'] = self.model(torch.tensor([ids], device=self.tdev), caches=st['caches'], pos=st['pos'])
+        st['pos'] += len(ids)
+        return logits[0, -1, :].float()
 
     # ── 채팅 템플릿: <|user|> q <|assistant|> a <|endoftext|> ...
     def encode_chat(self, turns):
@@ -100,7 +118,6 @@ class LM:
 
         allow: 이 호출 동안 허용할 토큰 id 집합 (None이면 전부). 문법 제약용.
         """
-        m = self.model
         if stop_state is not None:
             stop_state.clear()
             stop_state.update(token=None, exhausted=False)
@@ -112,19 +129,16 @@ class LM:
             raise ValueError('문맥 초과: 프롬프트 {} + 생성 {} > {}'.format(len(ids), n, self.block))
         if cancel_event is not None and cancel_event.is_set():
             raise GenerationCancelled()
-        idx = torch.tensor([ids], device=self.dev)
-        caches, cur, pos = m.empty_cache(), idx, 0
+        st, cur = self._start(), list(ids)
         gen = []
         allow_mask = None
         if allow is not None:
-            allow_mask = torch.full((self.cfg['vocab_size'],), float('-inf'), device=self.dev)
+            allow_mask = torch.full((self.cfg['vocab_size'],), float('-inf'), device=self.tdev)
             allow_mask[list(allow)] = 0
         for _ in range(n):
             if cancel_event is not None and cancel_event.is_set():
                 raise GenerationCancelled()
-            logits, caches = m(cur, caches=caches, pos=pos)
-            pos += cur.shape[1]
-            lg = logits[0, -1, :].float()
+            lg = self._step(st, cur)
             for t in set(gen):
                 lg[t] = lg[t] * rep if lg[t] < 0 else lg[t] / rep
             lg = lg / max(1e-6, temp)
@@ -143,8 +157,7 @@ class LM:
                     stop_state['token'] = nx
                 break
             gen.append(nx)
-            cur = torch.tensor([[nx]], device=self.dev)
-            idx = torch.cat((idx, cur), 1)
+            cur = [nx]
             yield nx
         else:
             if stop_state is not None:
@@ -152,6 +165,55 @@ class LM:
 
     def decode(self, ids):
         return self.tok.decode(ids).replace('<|endoftext|>', '')
+
+
+class GGUFLM(LM):
+    """to_gguf_qwen3.py --meta 로 만든 GGUF를 llama.cpp로 돌린다.
+
+    토큰화는 우리 BPE로 하고 **토큰 id만** 넘긴다: llama.cpp 자체 토큰화는 우리와 다를 때가 있고(30개 중 3개),
+    글자로 넘기면 특수 토큰이 쪼개질 수 있다. 샘플링은 LM.generate를 그대로 쓴다.
+    """
+    def __init__(self, ckpt, device='cpu'):
+        meta_path = os.path.splitext(ckpt)[0] + '.meta.json'
+        if not os.path.exists(meta_path):
+            raise ValueError('GGUF 옆에 메타 파일이 없다: ' + meta_path)
+        with open(meta_path, encoding='utf-8') as f:
+            meta = json.load(f)
+        cfg, special, tk = meta['cfg'], meta['special'], meta['tokenizer']
+        if len(tk['vocab']) != cfg['vocab_size']:
+            raise ValueError('tokenizer/model vocab 크기가 다르다')
+        for key in ('user', 'assistant', 'eot'):
+            if not isinstance(special.get(key), int) or not 0 <= special[key] < cfg['vocab_size']:
+                raise ValueError('필수 특수 토큰이 없거나 범위를 벗어났다: ' + key)
+        self.tool_mode = checkpoint_tool_mode(meta, special, cfg['vocab_size'])
+        import llama_cpp
+        self._api = llama_cpp
+        self.llama = llama_cpp.Llama(ckpt, n_ctx=cfg['block_size'], n_gpu_layers=-1 if device == 'mps' else 0,
+                                     verbose=False)
+        if self.llama.n_vocab() != meta['n_vocab_gguf']:
+            raise ValueError('GGUF와 메타 파일의 vocab 크기가 다르다')
+        self.tok = BPE([tuple(m) for m in tk['merges']], list(tk['vocab']))
+        self.dev, self.tdev, self.cfg, self.ckpt = device, 'cpu', cfg, ckpt
+        self.block, self.special = cfg['block_size'], special
+        self.ban, self.n_params = self.tok.unk_ids, meta['n_params']
+        self.name = os.path.splitext(os.path.basename(ckpt))[0]
+        self._kv = []
+        atexit.register(self.llama.close)       # 안 닫고 끝나면 Metal 해제 순서 때문에 종료 때 abort가 난다
+
+    def _start(self):
+        return {'first': True}
+
+    def _step(self, st, ids):
+        if st.pop('first', False):          # 앞 호출과 같은 앞부분은 KV 캐시를 다시 쓴다 (도구 턴은 같은 대화를 2~3번 넣는다)
+            keep = 0
+            while keep < min(len(self._kv), len(ids) - 1) and self._kv[keep] == ids[keep]:
+                keep += 1
+            self._kv, self.llama.n_tokens, ids = ids[:keep], keep, ids[keep:]
+        self.llama.eval(ids)
+        self._kv = self._kv + list(ids)
+        n = self.llama.n_vocab()
+        ptr = self._api.llama_get_logits_ith(self.llama.ctx, -1)
+        return torch.from_numpy(np.ctypeslib.as_array(ptr, shape=(n,)).copy()[:self.cfg['vocab_size']])
 
 
 class Streamer:

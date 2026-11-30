@@ -12,7 +12,7 @@ from gen import GenerationCancelled
 from tools import calc, clock, route, wants_search
 
 
-TOOLS = ('calc', 'clock', 'search')
+TOOLS = ('calc', 'clock', 'search', 'memo', 'schedule')
 CALL_TOKEN_LIMIT = 64
 
 
@@ -25,11 +25,14 @@ class ToolProtocolError(ValueError):
 
 
 class Session:
-    def __init__(self, lm, search=None, router=None):
+    def __init__(self, lm, search=None, router=None, organizer=None):
         self.lm = lm
         self.search = search
         self.router = router
-        self.tools = {'calc': True, 'clock': True, 'search': search is not None}
+        self.organizer = organizer
+        self.search_assist = True      # auto: 모델이 도구를 안 부르면 하네스가 검색할지 정한다
+        self.tools = {'calc': True, 'clock': True, 'search': search is not None,
+                      'memo': organizer is not None, 'schedule': organizer is not None}
         self.rag_min = 25.0
         self.rag_k = 1
         self.keep_turns = 0
@@ -157,6 +160,21 @@ class Session:
     @staticmethod
     def _sample_args(gen):
         return {k: v for k, v in gen.items() if k != 'n'}
+
+    @staticmethod
+    def _greedy_args():
+        """도구 판단과 호출은 늘 1순위 토큰 — 온도로 뽑으면 같은 질문에 도구를 불렀다 안 불렀다 한다."""
+        return dict(temp=1e-4, top_k=1, rep=1.0)
+
+    def _assist_search(self, msg, execution, cancel_event):
+        """모델이 도구를 안 불렀을 때 검색 결과 또는 None. 질문 단서 + BM25 문턱(규칙 라우터와 같다)."""
+        if not self.search_assist or self.search is None or not execution['tools'].get('search'):
+            return None
+        if route(msg) is not None or not wants_search(msg):
+            return None
+        self._check_cancel(cancel_event)
+        hits = self.search(msg, execution['rag_k'])
+        return hits if hits and hits[0][2] >= execution['rag_min'] else None
 
     @staticmethod
     def _prompt_turns(records, msg):
@@ -306,8 +324,12 @@ class Session:
                                       stop={self.lm.special['end'], self.lm.special['eot'],
                                             self.lm.special['user']},
                                       stop_state=stop_state, cancel_event=cancel_event,
-                                      **self._sample_args(gen)))
+                                      **self._greedy_args()))
         if not first or first[0] != self.lm.special['tool']:
+            hits = self._assist_search(msg, execution, cancel_event)
+            if hits:
+                return self._answer_with_tool(records, msg, 'search', msg, hits, self._encode_call('search', msg), gen,
+                                              {'backend': 'search-assist', 'label': 'search'})
             prefix, remaining = first, 0
             if first and stop_state.get('exhausted') and gen['n'] > 1:
                 probe_n = min(CALL_TOKEN_LIMIT - 1, gen['n'] - 1)
@@ -330,7 +352,7 @@ class Session:
                                      stop={self.lm.special['end'], self.lm.special['eot'],
                                            self.lm.special['user']},
                                      stop_state=call_state, cancel_event=cancel_event,
-                                     **self._sample_args(gen)))
+                                     **self._greedy_args()))
         if call_state.get('token') != self.lm.special['end'] or 1 + len(rest) >= CALL_TOKEN_LIMIT:
             raise ToolProtocolError('도구 호출이 64토큰 안에 <|end|>로 끝나지 않았다')
         decoded = self.lm.decode(rest).strip()
@@ -350,25 +372,35 @@ class Session:
                 raise ToolProtocolError('clock 도구에는 인자가 없어야 한다')
             self._check_cancel(cancel_event)
             result = clock()
+        elif name in ('memo', 'schedule'):
+            self._check_cancel(cancel_event)
+            try:
+                result = self.organizer(name, arg)
+            except ValueError as e:
+                raise ToolProtocolError(str(e)) from e
         else:
             if not arg:
                 raise ToolProtocolError('search 도구 인자가 비었다')
             self._check_cancel(cancel_event)
             result = self.search(arg, execution['rag_k'])
         call = [self.lm.special['tool']] + rest + [self.lm.special['end']]
+        return self._answer_with_tool(records, msg, name, arg, result, call, gen, None)
+
+    def _answer_with_tool(self, records, msg, name, arg, result, call, gen, decision):
+        budget = self.lm.block - gen['n']
         while True:
             base = self._encode_protocol(records, msg)
             ids = base + call + [self.lm.special['result']] + self.lm.tok.encode(
                 self._result_text(name, result)) + [self.lm.special['end']]
             if len(ids) <= budget:
-                return records, ids, name, arg, result, None, [], gen['n']
+                return records, ids, name, arg, result, decision, [], gen['n']
             if records:
                 records = records[1:]
                 continue
             if name == 'search':
                 result, ids = self._fit_protocol_search(base, call, result, budget)
                 if len(ids) <= budget:
-                    return records, ids, name, arg, result, None, [], gen['n']
+                    return records, ids, name, arg, result, decision, [], gen['n']
             self._budget_error(len(ids), budget, gen['n'])
 
     def _fit_plain_protocol(self, records, msg, n):

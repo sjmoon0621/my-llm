@@ -15,11 +15,12 @@ import commands
 from decisions import build_router
 from gen import GenerationCancelled, LM, Streamer
 from loop import Session
+from organizer import Organizer
 from store import Store
 
 APP = os.path.join(_paths.BUNDLE, 'app', 'index.html')
 DEFAULTS = dict(rag_min=25.0, rag_k=1, keep_turns=0, temp=0.7, n=300, rep=1.2,
-                tools={'calc': True, 'clock': True, 'search': True}, default_ckpt=None)
+                tools={'calc': True, 'clock': True, 'search': True, 'memo': True, 'schedule': True}, default_ckpt=None)
 S = dict(lm=None, sess=None, store=None, cfg=None, status='시작 중', load_error=None, loading=False,
          device='cpu', generation_lock=threading.Lock(), state_lock=threading.RLock(),
          load_lock=threading.Lock(), load_thread=None, tasks={}, tasks_lock=threading.Lock(), stopping=False)
@@ -94,7 +95,8 @@ def _load_worker(ckpt, set_default=False):
                 search = Search(index_dir); search_note = None
             except FileNotFoundError as e:
                 search, search_note = None, str(e)
-            candidate_session = Session(candidate, search, router=build_router(S['cfg']))
+            candidate_session = Session(candidate, search, router=build_router(S['cfg']),
+                                        organizer=Organizer(S['cfg']['db_path']))
             if S['stopping']:
                 return
             with S['generation_lock']:
@@ -241,7 +243,7 @@ class H(BaseHTTPRequestHandler):
         if 'rep' in values: out['rep'] = commands._finite(values['rep'], '반복 페널티', 1, 5)
         if 'tools' in values:
             if not isinstance(values['tools'], dict): raise ValueError('tools 객체가 필요하다')
-            current = (_settings().get('tools') or DEFAULTS['tools']).copy()
+            current = dict(DEFAULTS['tools'], **(_settings().get('tools') or {}))
             for key, value in values['tools'].items():
                 if key not in current or not isinstance(value, bool): raise ValueError('잘못된 도구 설정')
                 current[key] = value

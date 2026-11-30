@@ -13,6 +13,7 @@ import _paths                                    # noqa: F401
 from decisions import build_router
 from gen import LM, Streamer
 from loop import Session
+from organizer import Organizer
 from tools import Search
 import commands
 
@@ -60,7 +61,9 @@ def main():
     a = ap.parse_args()
     lm = LM(a.ckpt, a.device)
     search = None if a.no_search else Search()
-    sess = Session(lm, search, router=build_router(_paths.config()))
+    cfg = _paths.config()
+    os.makedirs(os.path.dirname(cfg['db_path']), exist_ok=True)
+    sess = Session(lm, search, router=build_router(cfg), organizer=Organizer(cfg['db_path']))
     print(lm.info())
     print(DIM + '도구: ' + ' · '.join(k for k, v in sess.tools.items() if v) + ' (모드 {}) · /help'.format(sess.mode) + RST)
     while True:

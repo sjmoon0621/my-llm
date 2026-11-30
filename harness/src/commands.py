@@ -14,7 +14,7 @@ from gen import LM
 COMMANDS = [
     ('help', '', '명령 목록'),
     ('clear', '', '현재 대화 내용 지우기'),
-    ('tools', '[calc|clock|search on|off]', '도구 허용 설정 (호출은 자동 — 명령으로 부르지 않는다)'),
+    ('tools', '[calc|clock|search|memo|schedule on|off]', '도구 허용 설정 (호출은 자동 — 명령으로 부르지 않는다)'),
     ('rag', '<문턱>', 'search가 지문을 붙이는 BM25 최소 점수'),
     ('k', '<n>', 'search 지문 개수'),
     ('hist', '<n>', '모델에 넣는 이전 턴 수 (run24는 0 권장)'),
@@ -54,13 +54,18 @@ def state(sess, lm, models_dir=None):
                 keep_turns=sess.keep_turns, block=lm.block, **sess.gen)
 
 
+def _ggufs(pattern):
+    """메타 파일이 있는 GGUF만 (없으면 하네스가 토크나이저를 모른다)."""
+    return [p for p in glob.glob(pattern) if os.path.exists(os.path.splitext(p)[0] + '.meta.json')]
+
+
 def models(models_dir=None):
     """models_dir 안의 체크포인트. 개발 runs에서만 기존 SFT 폴더 필터를 유지한다."""
     d = models_dir or _paths.config()['models_dir']
-    nested = sorted(glob.glob(os.path.join(d, '*/best.pt')))
+    nested = sorted(glob.glob(os.path.join(d, '*/best.pt')) + _ggufs(os.path.join(d, '*/*.gguf')))
     dev_runs = not _paths.FROZEN and os.path.realpath(d) == os.path.realpath(os.path.join(_paths.ROOT, 'runs'))
     out = [p for p in nested if not dev_runs or 'sft' in os.path.basename(os.path.dirname(p)).lower()]
-    out += sorted(glob.glob(os.path.join(d, '*.pt')))
+    out += sorted(glob.glob(os.path.join(d, '*.pt')) + _ggufs(os.path.join(d, '*.gguf')))
     return out
 
 
@@ -130,7 +135,7 @@ def apply(line, sess, lm, conversation_id=None):
     if cmd == 'tools':
         if args:
             if len(args) != 2 or args[0] not in sess.tools or args[1] not in ('on', 'off'):
-                raise ValueError('사용법: /tools calc|clock|search on|off')
+                raise ValueError('사용법: /tools calc|clock|search|memo|schedule on|off')
             sess.tools[args[0]] = args[1] == 'on'
         return lm, ' · '.join('{} {}'.format(k, 'on' if v else 'off') for k, v in sess.tools.items()) \
             + '  (모드 {})'.format(sess.mode)

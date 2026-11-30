@@ -3,6 +3,8 @@
     .venv/bin/python -u harness/src/index.py                 # 전체 (65,937편, 몇 분)
     .venv/bin/python -u harness/src/index.py --limit 2000    # 빠른 확인
     .venv/bin/python -u harness/src/index.py --query "광합성 과정"   # 색인 검색해 보기
+    .venv/bin/python -u harness/src/index.py --wiki data/cleaned/kowiki_20261001/wiki_ko.jsonl \
+        --out harness/data/wiki_ko_20261001         # 2026-10 전체 위키 (673,097편, 12분, 3.2GB)
 
 출력: harness/data/wiki_ko/
     passages.txt      문단(≤1,000자) 한 줄씩 — 모델에 넣을 지문
@@ -171,6 +173,7 @@ def query(q, k=5, mode='bigram'):
 
 
 def main():
+    global WIKI, OUT
     ap = argparse.ArgumentParser()
     ap.add_argument('--limit', type=int, default=0, help='문서 수 제한 (빠른 확인용)')
     ap.add_argument('--max-chars', type=int, default=1000, help='돌려줄 문단 상한')
@@ -178,7 +181,10 @@ def main():
     ap.add_argument('--query', help='색인을 만들지 않고 검색만')
     ap.add_argument('-k', type=int, default=5)
     ap.add_argument('--terms', default='bigram', choices=['bigram', 'bpe'], help='단어 단위. bigram=글자 2-gram, bpe=BPE 토큰')
+    ap.add_argument('--wiki', default=WIKI, help='입력 문서 JSONL (한 줄 = {title, text})')
+    ap.add_argument('--out', default=OUT, help='색인 폴더')
     a = ap.parse_args()
+    WIKI, OUT = a.wiki, a.out
     if a.query:
         query(a.query, a.k, a.terms)
     else:
