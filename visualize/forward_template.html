@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>75M 모델 한 토큰의 연산 과정</title>
+<style>
+:root{--bg:#f7f8fa;--card:#fff;--fg:#1c2230;--dim:#5d6678;--line:#dfe3ea;--acc:#2f6fde;--pos:#d9483b;--neg:#2f6fde;--hi:#fff4c2;--ok:#1f8a4c}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1218;--card:#171b23;--fg:#e7eaf0;--dim:#97a0b3;--line:#2a303c;--acc:#79a7ff;--pos:#ff7a6b;--neg:#6ea2ff;--hi:#3a3420;--ok:#5fd08f}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,"Apple SD Gothic Neo","Pretendard","Noto Sans KR",sans-serif}
+header{max-width:1180px;margin:0 auto;padding:20px 20px 8px}
+h1{font-size:22px;margin:0 0 4px}
+.sub{color:var(--dim);font-size:13px}
+.bar{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}
+.bar-in{max-width:1180px;margin:0 auto;padding:10px 20px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+button,select{font:inherit;font-size:14px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:8px;padding:6px 12px;cursor:pointer;min-height:36px}
+button.primary{background:var(--acc);border-color:var(--acc);color:#fff;min-width:88px}
+.prog{flex:1 1 220px;height:8px;background:var(--line);border-radius:4px;overflow:hidden;min-width:140px}
+.prog>div{height:100%;width:0;background:var(--acc)}
+.clock{font-variant-numeric:tabular-nums;color:var(--dim);font-size:13px;min-width:92px;text-align:right}
+.flow{max-width:1180px;margin:0 auto;padding:10px 20px 0;display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.chip{font-size:12.5px;padding:4px 9px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--dim);cursor:pointer;white-space:nowrap}
+.chip.done{color:var(--fg)}
+.chip.now{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+.arrow{color:var(--dim);font-size:12px}
+main{max-width:1180px;margin:0 auto;padding:14px 20px 40px;display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px}
+@media (max-width:900px){main{grid-template-columns:minmax(0,1fr)}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+.stage-title{font-size:19px;font-weight:700;margin:0 0 2px}
+.stage-where{font-size:13px;color:var(--acc);font-weight:600}
+.caption{margin:10px 0 14px;font-size:15.5px}
+.formula{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13.5px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:8px 0;white-space:normal;overflow-wrap:anywhere}
+.viz>.grow{flex:0 0 auto}
+.numv{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13.5px;line-height:1.7;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;overflow-wrap:anywhere}
+.numv .nv{transition:opacity .12s}.numv .nv.off{opacity:.12}.numv .nd{color:var(--dim)}
+.lab .cnt{color:var(--dim);font-weight:400}
+.nmbox{max-width:100%;overflow-x:auto}
+table.nm{border-collapse:collapse;font-family:ui-monospace,Menlo,monospace;font-size:12.5px;border-left:2px solid var(--fg);border-right:2px solid var(--fg)}
+table.nm th{color:var(--dim);font-weight:400;padding:1px 6px;font-size:11px}
+table.nm td{padding:2px 6px;text-align:right;font-variant-numeric:tabular-nums}
+.viz .row>.nmbox+.grow{flex:1 1 220px}
+@media (max-width:600px){table.nm{font-size:10.5px}table.nm td{padding:2px 3px}table.nm th{padding:1px 3px}.numv{font-size:12.5px}}
+.hm{border-collapse:collapse;font-size:12px;width:100%;table-layout:fixed}
+.hm th{font-weight:500;color:var(--dim);padding:3px 2px;text-align:center}
+.hm th.tk{text-align:left;width:92px;font-family:ui-monospace,Menlo,monospace;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hm td{text-align:center;padding:4px 1px;font-variant-numeric:tabular-nums;border:1px solid var(--card);color:var(--fg)}
+@media (max-width:600px){.hm th.tk{width:70px}.hm td{font-size:10.5px}}
+.viz{display:flex;flex-direction:column;gap:12px}
+.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.lab{font-size:12.5px;color:var(--dim);margin-bottom:3px}
+.lab b{color:var(--fg)}
+canvas.strip{width:100%;height:22px;display:block;border-radius:4px;image-rendering:pixelated;background:var(--bg)}
+canvas.mat{width:150px;height:150px;border-radius:6px;image-rendering:pixelated;border:1px solid var(--line)}
+.grow{flex:1 1 260px;min-width:0}
+.op{font-size:22px;color:var(--dim);padding:0 2px}
+.dot{font-family:ui-monospace,Menlo,monospace;font-size:13px;line-height:1.9;word-break:break-all}
+.dot .t{display:inline-block;padding:0 4px;border-radius:4px;opacity:.18;transition:opacity .15s}
+.dot .t.on{opacity:1;background:var(--hi)}
+.dot .res{font-weight:700;color:var(--acc)}
+.heads{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+@media (max-width:600px){.heads{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.head{border:1px solid var(--line);border-radius:8px;padding:6px}
+.head .ht{font-size:12px;color:var(--dim)}
+.bars{display:flex;flex-direction:column;gap:3px}
+.brow{display:grid;grid-template-columns:92px minmax(0,1fr) 62px;gap:6px;align-items:center;font-size:12.5px}
+.brow .tk{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:ui-monospace,Menlo,monospace}
+.brow .bb{height:14px;background:var(--line);border-radius:3px;position:relative;overflow:hidden}
+.brow .bb>div{position:absolute;top:0;bottom:0;left:0;background:var(--acc);border-radius:3px}
+.brow .bb>div.neg{background:var(--neg);opacity:.6}
+.brow .v{font-variant-numeric:tabular-nums;text-align:right;color:var(--dim)}
+.brow.pick .tk{color:var(--ok);font-weight:700}
+.mini{display:flex;gap:2px;align-items:flex-end;height:46px}
+.mini>div{flex:1;background:var(--acc);border-radius:2px 2px 0 0;min-height:1px}
+.tokens{display:flex;flex-wrap:wrap;gap:6px}
+.tok{font-family:ui-monospace,Menlo,monospace;font-size:13px;border:1px solid var(--line);border-radius:6px;padding:3px 7px;background:var(--bg);opacity:.2;transition:opacity .2s}
+.tok.on{opacity:1}
+.tok.cur{border-color:var(--acc);box-shadow:0 0 0 2px var(--acc) inset}
+.tok small{color:var(--dim);margin-left:4px}
+.side h3{font-size:14px;margin:0 0 6px}
+.side .card+.card{margin-top:12px}
+.shape{font-family:ui-monospace,Menlo,monospace;font-size:13px}
+.out{font-size:20px;min-height:34px;word-break:keep-all}
+.out .gen{color:var(--ok);font-weight:700}
+.legend{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dim)}
+.legend canvas{width:120px;height:10px;border-radius:3px}
+.cum{position:relative;height:38px;border-radius:6px;overflow:hidden;display:flex;border:1px solid var(--line)}
+.cum>div{height:100%;border-right:1px solid var(--card);display:flex;align-items:center;justify-content:center;font-size:12px;color:#fff;overflow:hidden;white-space:nowrap}
+.marker{position:absolute;top:-4px;bottom:-4px;width:3px;background:var(--fg);transition:left .1s}
+.dial{width:120px;height:120px}
+.fastlist{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:4px}
+.fastlist>div{height:26px;border-radius:5px;background:var(--line);font-size:11px;display:flex;align-items:center;justify-content:center;color:var(--dim)}
+.fastlist>div.done{background:var(--acc);color:#fff}
+.fastlist>div.now{outline:2px solid var(--acc);outline-offset:1px;color:var(--fg)}
+.small{font-size:12.5px;color:var(--dim)}
+.pill{display:inline-block;font-size:12px;padding:1px 7px;border-radius:999px;background:var(--bg);border:1px solid var(--line);margin-right:4px}
+footer{max-width:1180px;margin:0 auto;padding:0 20px 30px;color:var(--dim);font-size:12.5px}
+</style>
+</head>
+<body>
+<header>
+  <h1>75M 한국어 모델이 토큰 하나를 내놓기까지</h1>
+  <div class="sub" id="meta"></div>
+</header>
+<div class="bar"><div class="bar-in">
+  <button class="primary" id="play">▶ 재생</button>
+  <button id="prev" title="이전 단계">◀ 이전</button>
+  <button id="next" title="다음 단계">다음 ▶</button>
+  <select id="speed" title="속도">
+    <option value="0.25">0.25배</option><option value="0.5">0.5배</option><option value="1" selected>1배</option>
+    <option value="2">2배</option><option value="4">4배</option><option value="8">8배</option>
+  </select>
+  <label class="small"><input type="checkbox" id="sound"> 틱 소리</label>
+  <div class="prog"><div id="progbar"></div></div>
+  <div class="clock" id="clock"></div>
+</div></div>
+<div class="flow" id="flow"></div>
+<main>
+  <section class="card">
+    <div class="stage-where" id="where"></div>
+    <h2 class="stage-title" id="title"></h2>
+    <div class="caption" id="caption"></div>
+    <div class="viz" id="viz"></div>
+  </section>
+  <aside class="side">
+    <div class="card">
+      <h3>지금 하는 계산</h3>
+      <div class="formula" id="eq"></div>
+      <div class="shape" id="shape"></div>
+    </div>
+    <div class="card">
+      <h3>출력</h3>
+      <div class="small" id="promptline"></div>
+      <div class="out" id="out"></div>
+    </div>
+    <div class="card" id="legendcard">
+      <h3>색 읽는 법</h3>
+      <div class="legend"><span>음수</span><canvas id="legend" width="120" height="10"></canvas><span>양수</span></div>
+      <p class="small" style="margin:8px 0 0">줄 하나가 벡터 하나다. 512칸이면 칸 512개가 가로로 늘어선다. 진할수록 절댓값이 크다. 정사각형 그림은 가중치 행렬에서 등간격으로 48×48칸만 뽑은 것이다.</p>
+    </div>
+  </aside>
+</main>
+<footer id="foot"></footer>
+<script>
+const TRACE=/*__TRACE__*/null;
+const STYLE=/*__STYLE__*/'color';
+</script>
+<script>
+(() => {
+const T = TRACE, M = T.meta, D = M.d, H = M.n_head, HD = M.hd, HID = M.hidden, L = M.n_layer;
+const $ = id => document.getElementById(id);
+const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const vis = s => esc(s).replace(/ /g, '␣').replace(/\n/g, '↵');
+const fmt = (v, n = 3) => (v >= 0 ? '' : '−') + Math.abs(v).toFixed(n);
+
+function dec(o) {
+  const bin = atob(o.b), u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  const a = new Float32Array(u.buffer); a.shape = o.n; a.scale = maxAbs(a); return a;
+}
+const NUM = STYLE === 'num';
+const nf = v => (v < 0 ? '−' : '') + Math.abs(v).toFixed(3);
+function numVec(data, upto) {
+  const n = data.length, head = n > 10 ? 6 : n, tail = n > 10 ? 2 : 0, show = upto == null ? n : upto, parts = [];
+  const cell = i => `<span class="nv${i < show ? '' : ' off'}">${nf(data[i])}</span>`;
+  for (let i = 0; i < head; i++) parts.push(cell(i));
+  if (tail) { parts.push('<span class="nd">…</span>'); for (let i = n - tail; i < n; i++) parts.push(cell(i)); }
+  return `[${parts.join(', ')}]`;
+}
+const cache = new Map();
+const V = o => { if (!cache.has(o)) cache.set(o, dec(o)); return cache.get(o); };
+
+const css = getComputedStyle(document.documentElement);
+const rgb = h => { h = h.trim(); if (h.length === 4) h = '#' + h[1]+h[1]+h[2]+h[2]+h[3]+h[3]; return [1,3,5].map(i => parseInt(h.slice(i, i+2), 16)); };
+const C_POS = rgb(css.getPropertyValue('--pos')), C_NEG = rgb(css.getPropertyValue('--neg')), C_BG = rgb(css.getPropertyValue('--card'));
+function color(v, s) {
+  const t = Math.max(-1, Math.min(1, v / (s || 1))), a = Math.pow(Math.abs(t), 0.6), c = t >= 0 ? C_POS : C_NEG;
+  return [0,1,2].map(i => Math.round(C_BG[i] + (c[i] - C_BG[i]) * a));
+}
+function paint(cv, data, w, h, upto, scale) {
+  cv.width = w; cv.height = h;
+  const g = cv.getContext('2d'), img = g.createImageData(w, h), s = scale || maxAbs(data), n = w * h;
+  for (let i = 0; i < n; i++) {
+    const c = i < (upto == null ? n : upto) ? color(data[i], s) : C_BG;
+    img.data[i*4] = c[0]; img.data[i*4+1] = c[1]; img.data[i*4+2] = c[2]; img.data[i*4+3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+}
+const maxAbs = a => { let m = 0; for (const v of a) m = Math.max(m, Math.abs(v)); return m || 1; };
+function strip(data, label, opts = {}) {
+  if (NUM) {
+    const box = el('div', 'grow'), t = el('div', 'numv');
+    box.append(el('div', 'lab', `${label} <span class="cnt">(${data.length}개)</span>`), t);
+    const draw = upto => { t.innerHTML = numVec(data, upto); };
+    draw(opts.empty ? 0 : null);
+    return { box, cv: t, draw, n: data.length };
+  }
+  const box = el('div', 'grow'), cv = el('canvas', 'strip');
+  box.append(el('div', 'lab', label), cv);
+  const s = opts.scale || maxAbs(data);
+  const draw = upto => paint(cv, data, data.length, 1, upto, s);
+  draw(opts.empty ? 0 : null);
+  return { box, cv, draw, n: data.length };
+}
+function numMat(c, label) {
+  const box = el('div', 'nmbox'), [R0, C0] = c.shape, v = c.v;
+  box.append(el('div', 'lab', `${label}`));
+  const rowL = [0, 1, 2, 3, R0 - 1], colL = [0, 1, 2, 3, 4, C0 - 1];
+  let h = '<table class="nm"><tr><th></th>' + colL.map((j, k) => (k === 5 ? '<th>⋯</th>' : '') + `<th>${j}</th>`).join('') + '</tr>';
+  v.forEach((row, ri) => {
+    if (ri === 4) h += '<tr><th>⋮</th>' + colL.map((_, k) => (k === 5 ? '<td>⋱</td>' : '') + '<td>⋮</td>').join('') + '</tr>';
+    h += `<tr><th>${rowL[ri]}</th>` + row.map((x, k) => (k === 5 ? '<td>⋯</td>' : '') + `<td>${nf(x)}</td>`).join('') + '</tr>';
+  });
+  box.insertAdjacentHTML('beforeend', h + '</table>');
+  return box;
+}
+function matrix(o, label, c) {
+  if (NUM && c) return numMat(c, label);
+  const box = el('div'), cv = el('canvas', 'mat'), a = V(o);
+  box.append(el('div', 'lab', label), cv);
+  paint(cv, a, o.n[1], o.n[0]);
+  return box;
+}
+const slice = (a, s, e) => a.subarray ? a.subarray(s, e) : a.slice(s, e);
+
+let tickOn = false, actx = null;
+function tick() {
+  if (!tickOn) return;
+  actx = actx || new AudioContext();
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.frequency.value = 1800; g.gain.setValueAtTime(0.06, actx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + 0.03);
+  o.connect(g).connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.035);
+}
+
+const S = [];
+const add = s => S.push(s);
+const toks = T.tokens, NT = toks.length, last = toks[NT - 1];
+const outText = [];
+
+function matmulStep(o) {
+  const ticks = o.ticks || 8;
+  add({ stage: o.stage, where: o.where, title: o.title, dur: o.dur, caption: o.caption, eq: o.eq, shape: o.shape,
+    enter(v) {
+      const r = el('div', 'row');
+      r.append(matrix(o.W, o.wlabel, o.Wc));
+      const right = el('div', 'grow');
+      const sin = strip(o.x, o.xlabel), sout = strip(o.y, o.ylabel, { empty: true });
+      right.append(sin.box, el('div', 'op', '× W ='), sout.box);
+      r.append(right); v.append(r);
+      this.sout = sout; this.last = -1;
+      if (o.demo) {
+        const dbox = el('div', 'dot'); v.append(el('div', 'lab', '<b>내적 한 칸을 실제 숫자로</b> — 출력 j번째 칸 = 입력 벡터와 W의 j번째 줄을 칸끼리 곱해서 모두 더한 값'), dbox);
+        this.terms = [];
+        o.demo.forEach((row, j) => {
+          const line = el('div');
+          line.append(el('span', 'small', `출력[${j}] = `));
+          const ts = [];
+          for (let i = 0; i < 8; i++) { const t = el('span', 't', `${fmt(o.din[i])}×${fmt(row.w[i])}`); line.append(t, document.createTextNode(i < 7 ? ' + ' : ' ')); ts.push(t); }
+          const rest = el('span', 't', `+ … 나머지 ${o.din.length - 8}항`); line.append(rest); ts.push(rest);
+          const res = el('span', 't res', ` = ${fmt(row.y, 4)}`); line.append(res); ts.push(res);
+          dbox.append(line); this.terms.push(ts);
+        });
+        this.dsplit = 0.55;
+      }
+    },
+    update(p) {
+      let q = p;
+      if (this.terms) {
+        const n = this.terms.length * this.terms[0].length, k = Math.floor(Math.min(1, p / this.dsplit) * n);
+        this.terms.flat().forEach((t, i) => t.classList.toggle('on', i < k));
+        q = p < this.dsplit ? 0 : (p - this.dsplit) / (1 - this.dsplit);
+      }
+      const step = Math.floor(q * ticks + 1e-9);
+      if (step !== this.last) { this.last = step; if (step > 0) tick(); this.sout.draw(Math.ceil(this.sout.n * step / ticks)); }
+    } });
+}
+
+function vecStep(o) {
+  add({ stage: o.stage, where: o.where, title: o.title, dur: o.dur, caption: o.caption, eq: o.eq, shape: o.shape,
+    enter(v) {
+      this.items = o.items.map(([a, lab, opt]) => { const s = strip(a, lab, Object.assign({ empty: true }, opt || {})); v.append(s.box); return s; });
+      if (o.extra) o.extra(v, this);
+      this.last = -1;
+    },
+    update(p) {
+      const n = this.items.length, k = Math.min(n, Math.floor(p * n * 1.25 + 1e-9) + 1);
+      if (k !== this.last) { this.last = k; this.items.forEach((s, i) => s.draw(i < k ? null : 0)); if (k > 1) tick(); }
+      if (o.extraUpdate) o.extraUpdate(p, this);
+    } });
+}
+
+// ── 1. 토큰화
+add({ stage: 'tok', where: '입력', title: '1. 글자를 토큰으로 자르기', dur: 9000,
+  caption: `프롬프트 "<b>${esc(M.prompt)}</b>"를 채팅 형식으로 감싼 뒤 토크나이저가 조각(토큰)으로 자른다. 토큰마다 사전 번호(id)가 있다. 이 모델의 사전에는 ${M.vocab.toLocaleString()}개 토큰이 있다. 마지막 <code>&lt;|assistant|&gt;</code>는 "이제 답할 차례"라는 신호다.`,
+  eq: 'text → [id₁, id₂, …, id_T]', shape: `T = ${NT}개 토큰`,
+  enter(v) { const w = el('div', 'tokens'); this.t = toks.map(t => { const e = el('span', 'tok', `${vis(t.p)}<small>${t.id}</small>`); w.append(e); return e; }); v.append(w); this.last = -1; },
+  update(p) { const k = Math.min(NT, Math.floor(p * NT * 1.2) + 1); if (k !== this.last) { this.last = k; this.t.forEach((e, i) => e.classList.toggle('on', i < k)); tick(); } } });
+
+// ── 2. 임베딩
+const EMB = V(T.emb);
+add({ stage: 'emb', where: '입력', title: '2. 임베딩: 번호를 벡터로', dur: 14000,
+  caption: `토큰 번호를 그대로 쓸 수는 없어서, ${M.vocab.toLocaleString()} × ${D} 크기의 <b>임베딩 행렬</b>에서 그 번호의 <b>행 하나</b>를 꺼낸다. "원핫 벡터(번호 자리만 1, 나머지 0) × 임베딩 행렬"과 같은 계산이다 — 1이 있는 자리의 행만 살아남는다. 토큰 ${NT}개가 각각 ${D}칸짜리 벡터가 된다.`,
+  eq: 'x_t = onehot(id_t) · E  =  E[id_t]', shape: `(${NT} × ${M.vocab}) · (${M.vocab} × ${D}) → (${NT} × ${D})`,
+  enter(v) {
+    const r = el('div', 'row'); r.append(matrix(T.E, `임베딩 행렬 E (${M.vocab}×${D})${NUM ? ' — 줄 번호 = 토큰 id' : ' 일부'}`, T.Ec));
+    const right = el('div', 'grow'); this.rows = toks.map((t, i) => { const s = strip(slice(EMB, i * D, (i + 1) * D), `<b>${vis(t.p)}</b> (id ${t.id}) → E[${t.id}]`, { empty: true, scale: EMB.scale }); right.append(s.box); return s; });
+    r.append(right); v.append(r);
+    v.append(el('div', 'small', `마지막 토큰 ${vis(last.p)}의 벡터 앞 12칸: [${T.emb_demo.map(x => fmt(x)).join(', ')}, …]`));
+    this.last = -1;
+  },
+  update(p) { const k = Math.min(NT, Math.floor(p * NT * 1.15) + 1); if (k !== this.last) { this.last = k; this.rows.forEach((s, i) => s.draw(i < k ? null : 0)); tick(); } } });
+
+add({ stage: 'emb', where: '입력', title: '3. 위치는 어떻게 아나?', dur: 9000,
+  caption: `임베딩에는 "몇 번째 토큰인가"가 들어 있지 않다. 이 모델은 위치를 더하지 않고, 잠시 뒤 어텐션 안에서 <b>q와 k 벡터를 위치만큼 회전</b>시켜 넣는다(RoPE). 이제 ${NT}개 벡터가 ${L}개 층을 차례로 지난다. 다음 토큰을 예측하는 건 <b>마지막 위치(${vis(last.p)})</b>의 벡터이므로, 화면은 이 벡터를 따라간다. 다른 위치도 같은 행렬로 똑같이 계산된다(어텐션에서 그 결과를 참고한다).`,
+  eq: '층 1 → 층 2 → … → 층 ' + L, shape: `한 층 = 어텐션 + FFN`,
+  enter(v) { v.append(strip(slice(EMB, (NT - 1) * D, NT * D), `따라갈 벡터: 마지막 위치 ${vis(last.p)} (${D}칸)`).box); }, update() {} });
+
+// ── 층
+function detailLayer(li) {
+  const R = T.layers[li], first = li === 0, slow = first ? 1 : 0.55;
+  const where = `층 ${li + 1} / ${L}`, stage = 'L' + li;
+  const dur = ms => Math.round(ms * slow);
+  const xin = V(R.x_in), n1 = V(R.n1), qraw = V(R.q_raw), kraw = V(R.k_raw), qn = V(R.q_norm), q = V(R.q), K = V(R.k), Vv = V(R.v);
+  const vLast = new Float32Array(D); for (let h = 0; h < H; h++) vLast.set(slice(Vv, (h * NT + NT - 1) * HD, (h * NT + NT) * HD), h * HD);
+  add({ stage, where, title: `층 ${li + 1} 시작: 들어온 벡터`, dur: dur(5000),
+    caption: first ? '한 층은 두 부분이다. ① <b>어텐션</b>: 앞 토큰들을 보고 필요한 정보를 가져온다. ② <b>FFN</b>: 가져온 정보를 토큰 안에서 가공한다. 둘 다 결과를 원래 벡터에 <b>더한다</b>(잔차 연결).' : `층 ${li + 1}도 같은 순서다. 행렬만 이 층의 것으로 바뀐다.`,
+    eq: 'x → x + Attn(Norm(x)) → + FFN(Norm(x))', shape: `x: (1 × ${D}), 크기 ‖x‖ = ${V(R.x_in) && Math.hypot(...xin).toFixed(2)}`,
+    enter(v) { v.append(strip(xin, `층 ${li + 1} 입력 x`).box); }, update() {} });
+  vecStep({ stage, where, title: 'RMSNorm: 크기 맞추기', dur: dur(7000),
+    caption: '행렬곱 전에 벡터 크기를 일정하게 맞춘다. 칸들의 제곱평균의 제곱근(rms)으로 나누고, 칸마다 학습된 배율 g를 곱한다. 방향은 그대로 두고 길이만 정리하는 셈이다.',
+    eq: 'n = x / rms(x) ⊙ g,  rms(x) = √(mean(x²))', shape: `(1×${D}) → (1×${D})`,
+    items: [[xin, '입력 x'], [n1, '정규화된 n']] });
+  matmulStep({ stage, where, title: 'Q 만들기: n × W_q', dur: dur(first ? 26000 : 9000), W: R.W.wq, Wc: R.Wc.wq, wlabel: `W_q (${D}×${D}) 일부`,
+    x: n1, xlabel: 'n (입력)', y: qraw, ylabel: 'q = n · W_q (질문 벡터)', demo: first ? R.demo.wq : null, din: first ? R.demo.wq_in : null,
+    caption: first ? '<b>행렬곱</b>이 처음 나온다. 출력 벡터의 칸 하나는 "입력 벡터 512칸 × W의 한 줄 512칸을 칸끼리 곱해서 모두 더한 값"(내적)이다. 이걸 출력 512칸에 대해 반복한다. 아래 실제 숫자로 4칸을 먼저 계산한 뒤, 나머지 칸이 틱 틱 채워진다. q는 "나는 어떤 정보를 찾고 있나"를 나타낸다.' : 'q: "무엇을 찾나". 같은 행렬곱이다.',
+    eq: 'q_j = Σᵢ nᵢ · W_q[j, i]   (i = 1…512)', shape: `(1×${D}) · (${D}×${D}) → (1×${D})`, ticks: 8 });
+  matmulStep({ stage, where, title: 'K 만들기: n × W_k', dur: dur(first ? 8000 : 5000), W: R.W.wk, Wc: R.Wc.wk, wlabel: `W_k (${D}×${D}) 일부`,
+    x: n1, xlabel: 'n', y: kraw, ylabel: 'k = n · W_k (이름표 벡터)', ticks: 8,
+    caption: 'k는 "나는 이런 정보를 갖고 있다"는 이름표다. 다른 위치의 q가 이 k와 맞춰 보며 누구를 볼지 정한다. 모든 위치가 자기 k를 만든다.',
+    eq: 'k = n · W_k', shape: `(1×${D}) · (${D}×${D}) → (1×${D})` });
+  matmulStep({ stage, where, title: 'V 만들기: n × W_v', dur: dur(first ? 8000 : 5000), W: R.W.wv, Wc: R.Wc.wv, wlabel: `W_v (${D}×${D}) 일부`,
+    x: n1, xlabel: 'n', y: vLast, ylabel: 'v = n · W_v (내용 벡터)', ticks: 8,
+    caption: 'v는 "나를 보면 실제로 건네줄 내용"이다. q·k로 누구를 볼지 정하고, 그 위치의 v를 가져온다.',
+    eq: 'v = n · W_v', shape: `(1×${D}) · (${D}×${D}) → (1×${D})` });
+  add({ stage, where, title: `헤드 ${H}개로 나누기`, dur: dur(7000),
+    caption: `512칸을 64칸씩 ${H}조각으로 자른다. 조각 하나가 <b>헤드</b>다. 헤드마다 따로 "누구를 볼지"를 정하므로, 한 층에서 ${H}가지 관점으로 앞 토큰들을 본다.`,
+    eq: `q (512) → [q¹ … q⁸] (각 64)`, shape: `(1×${D}) → (${H}×${HD})`,
+    enter(v) { const g = el('div', 'heads'); this.s = []; for (let h = 0; h < H; h++) { const b = el('div', 'head'); const s = strip(slice(qraw, h * HD, (h + 1) * HD), `헤드 ${h + 1}의 q`, { empty: true, scale: qraw.scale }); b.append(s.box); g.append(b); this.s.push(s); } v.append(g); this.last = -1; },
+    update(p) { const k = Math.min(H, Math.floor(p * H * 1.2) + 1); if (k !== this.last) { this.last = k; this.s.forEach((s, i) => s.draw(i < k ? null : 0)); tick(); } } });
+  const pair = [0, 16];
+  add({ stage, where, title: 'QK-Norm과 RoPE: 위치만큼 회전', dur: dur(first ? 16000 : 7000),
+    caption: `헤드마다 q와 k의 길이를 다시 맞춘 뒤(QK-Norm), <b>64칸을 두 칸씩 32쌍</b>으로 묶어 평면 위의 점으로 보고 위치 m만큼 회전시킨다. 쌍마다 회전 속도가 다르다(앞쪽 쌍은 빠르게, 뒤쪽 쌍은 느리게). 회전한 q와 k를 내적하면 결과가 <b>두 위치의 차이</b>에만 따라 달라지므로, 모델이 "몇 칸 떨어졌나"를 알 수 있다. 아래는 헤드 1의 q에서 쌍 두 개가 마지막 위치 m=${NT - 1}만큼 돌아가는 모습이다.`,
+    eq: '(a, b) → (a cos mθᵢ − b sin mθᵢ,  a sin mθᵢ + b cos mθᵢ),  θᵢ = 10000^(−2i/64)', shape: `헤드 1, 위치 m = ${NT - 1}`,
+    enter(v) {
+      v.append(strip(slice(qraw, 0, HD), '헤드 1 q (원래)').box, strip(slice(qn, 0, HD), 'QK-Norm 후').box, strip(slice(q, 0, HD), 'RoPE 회전 후').box);
+      v.append(el('div', 'small', '회색: 회전 전(QK-Norm 후) · 파랑: 위치만큼 회전한 뒤. 쌍 0은 위치 한 칸에 1라디안씩, 쌍 16은 0.01라디안씩 돈다.'));
+      const r = el('div', 'row'); this.d = pair.map(i => { const c = el('canvas', 'dial'); c.width = 240; c.height = 240; const b = el('div'); b.append(el('div', 'lab', `쌍 ${i} (θ = ${Math.pow(10000, -2 * i / HD).toExponential(2)})`), c); r.append(b); return c; });
+      v.append(r);
+    },
+    update(p) {
+      pair.forEach((i, j) => {
+        const c = this.d[j], g = c.getContext('2d'), a = qn[2 * i], b = qn[2 * i + 1], ang = Math.pow(10000, -2 * i / HD) * (NT - 1) * Math.min(1, p * 1.3);
+        const ra = a * Math.cos(ang) - b * Math.sin(ang), rb = a * Math.sin(ang) + b * Math.cos(ang), s = 90 / (Math.hypot(a, b) || 1);
+        g.clearRect(0, 0, 240, 240); g.strokeStyle = css.getPropertyValue('--line'); g.lineWidth = 2; g.beginPath(); g.arc(120, 120, 90, 0, 7); g.stroke();
+        g.beginPath(); g.moveTo(10, 120); g.lineTo(230, 120); g.moveTo(120, 10); g.lineTo(120, 230); g.stroke();
+        const arrow = (x, y, col) => { g.strokeStyle = col; g.lineWidth = 5; g.beginPath(); g.moveTo(120, 120); g.lineTo(120 + x * s, 120 - y * s); g.stroke(); };
+        arrow(a, b, css.getPropertyValue('--dim')); arrow(ra, rb, css.getPropertyValue('--acc'));
+      });
+    } });
+  const sc = R.score, pr = R.prob;
+  function headView(v, ctx) {
+    v.append(el('div', 'lab', '<b>헤드 1</b> 자세히'));
+    const bars = el('div', 'bars'); ctx.rows = toks.map(t => { const r = el('div', 'brow'); r.innerHTML = `<span class="tk">${vis(t.p)}</span><span class="bb"><div></div></span><span class="v"></span>`; bars.append(r); return r; }); v.append(bars);
+    v.append(el('div', 'lab', `<b>헤드 ${H}개 전체</b> (줄 = 토큰, 칸 = 헤드)`));
+    const tb = el('table', 'hm'); let hd = '<tr><th class="tk"></th>'; for (let h = 0; h < H; h++) hd += `<th>${h + 1}</th>`; tb.innerHTML = hd + '</tr>';
+    ctx.cells = toks.map(t => { const tr = el('tr'); tr.append(el('th', 'tk', vis(t.p))); const cs = []; for (let h = 0; h < H; h++) { const td = el('td'); tr.append(td); cs.push(td); } tb.append(tr); return cs; });
+    v.append(tb);
+  }
+  function headPaint(ctx, val, k, mode) {
+    const mx0 = Math.max(...val[0].map(Math.abs));
+    ctx.rows.forEach((r, i) => { const x = val[0][i], b = r.querySelector('.bb>div'); b.style.width = (i < k ? Math.abs(x) / (mode === 'p' ? 1 : mx0) * 100 : 0) + '%'; b.className = x < 0 ? 'neg' : ''; r.querySelector('.v').textContent = i < k ? (mode === 'p' ? (x * 100).toFixed(1) + '%' : fmt(x, 2)) : ''; });
+    for (let h = 0; h < H; h++) { const mx = mode === 'p' ? 1 : Math.max(...val[h].map(Math.abs)); ctx.cells.forEach((cs, i) => { const td = cs[h], x = val[h][i]; if (i >= k) { td.textContent = ''; td.style.background = ''; return; } const c = color(mode === 'p' ? Math.sqrt(x) : x, mode === 'p' ? 1 : mx); td.style.background = `rgb(${c})`; td.textContent = mode === 'p' ? Math.round(x * 100) : x.toFixed(1); }); }
+  }
+  add({ stage, where, title: '점수: 마지막 q · 각 위치의 k', dur: dur(first ? 20000 : 8000),
+    caption: `헤드마다 마지막 위치의 q를 <b>모든 위치의 k와 내적</b>한다. 숫자가 클수록 "그 토큰이 지금 찾는 정보와 맞는다". 64칸 벡터 내적은 칸 수가 많을수록 커지므로 √64 = 8로 나눈다. 미래 토큰은 볼 수 없게 가리는데(마스크), 지금은 마지막 위치라 가릴 미래가 없다.`,
+    eq: 'score_t = (q · k_t) / √64', shape: `헤드마다 (1×64)·(64×${NT}) → (1×${NT})`,
+    enter(v) { headView(v, this); this.last = -1; },
+    update(p) { const k = Math.min(NT, Math.floor(p * NT * 1.15) + 1); if (k !== this.last) { this.last = k; tick(); headPaint(this, sc, k, 's'); } } });
+  add({ stage, where, title: 'softmax: 점수를 비율로', dur: dur(first ? 14000 : 6000),
+    caption: '점수를 e^점수로 바꾸고 전체 합으로 나누면, 모두 양수이고 합이 1인 <b>비율</b>(%)이 된다. 큰 점수는 훨씬 커지고 작은 점수는 0에 가까워진다. 이 비율이 "각 토큰을 얼마나 참고할지"다. 표를 세로로 읽으면 헤드마다 보는 토큰이 다르다.',
+    eq: 'p_t = e^{score_t} / Σ_s e^{score_s}', shape: `헤드마다 ${NT}칸, 합 = 100%`,
+    enter(v) { headView(v, this); headPaint(this, sc, NT, 's'); this.last = -1; },
+    update(p) { const k = p < 0.35 ? 0 : 1; if (k !== this.last) { this.last = k; tick(); headPaint(this, k ? pr : sc, NT, k ? 'p' : 's'); } } });
+  const hout = V(R.head_out);
+  add({ stage, where, title: 'v의 가중합: 정보 가져오기', dur: dur(first ? 16000 : 7000),
+    caption: `각 위치의 v(내용)에 softmax 비율을 곱해서 모두 더한다. 비율이 큰 토큰의 내용이 많이 섞인다. 헤드 1이 가장 많이 본 토큰은 <b>${vis(toks[pr[0].indexOf(Math.max(...pr[0]))].p)}</b>(${(Math.max(...pr[0]) * 100).toFixed(1)}%)다. 헤드 ${H}개의 결과(각 64칸)를 다시 이어 붙이면 512칸이 된다.`,
+    eq: 'out = Σ_t p_t · v_t   (헤드마다), 그다음 [out¹ … out⁸] 이어 붙이기', shape: `헤드마다 (1×${NT})·(${NT}×64) → (1×64), 합쳐서 (1×${D})`,
+    enter(v) {
+      v.append(el('div', 'lab', '<b>헤드 1</b>: 위치별 v (줄 하나 = 64칸) × 비율'));
+      this.rows = toks.map((t, i) => { const r = el('div', 'row'); const s = strip(slice(Vv, (0 * NT + i) * HD, (0 * NT + i + 1) * HD), `${vis(t.p)} × ${(pr[0][i] * 100).toFixed(1)}%`, { scale: Vv.scale }); s.box.style.opacity = 0.15 + 0.85 * Math.min(1, pr[0][i] * 3); r.append(s.box); v.append(r); return s; });
+      this.sum = strip(slice(hout, 0, HD), '= 헤드 1 결과 (64칸)', { empty: true }); v.append(this.sum.box);
+      this.all = strip(hout, `헤드 ${H}개 이어 붙임 (${D}칸)`, { empty: true }); v.append(this.all.box); this.last = -1;
+    },
+    update(p) { const k = p < 0.5 ? 0 : p < 0.8 ? 1 : 2; if (k !== this.last) { this.last = k; if (k) tick(); this.sum.draw(k >= 1 ? null : 0); this.all.draw(k >= 2 ? null : 0); } } });
+  matmulStep({ stage, where, title: '출력 투영: × W_o', dur: dur(first ? 8000 : 5000), W: R.W.wo, Wc: R.Wc.wo, wlabel: `W_o (${D}×${D}) 일부`,
+    x: hout, xlabel: '헤드 결과 이어 붙인 것', y: V(R.o), ylabel: '어텐션 출력 = · W_o', ticks: 8,
+    caption: '헤드별로 따로 가져온 정보를 행렬곱 한 번으로 섞어서 512칸 출력으로 만든다.',
+    eq: 'a = out · W_o', shape: `(1×${D}) · (${D}×${D}) → (1×${D})` });
+  vecStep({ stage, where, title: '잔차 연결: 원래 벡터에 더하기', dur: dur(6000),
+    caption: '어텐션 결과를 원래 벡터 x에 <b>더한다</b>. 원래 정보는 그대로 두고, 앞 토큰에서 가져온 정보를 덧붙이는 것이다. 층이 깊어도 학습이 잘 되는 이유이기도 하다.',
+    eq: "x' = x + a", shape: `(1×${D}) + (1×${D})`,
+    items: [[xin, 'x (층 입력)'], [V(R.o), '+ a (어텐션 출력)'], [V(R.x_mid), "= x'"]] });
+  vecStep({ stage, where, title: 'FFN 앞 RMSNorm', dur: dur(4000), caption: '이번엔 FFN에 넣기 전에 다시 크기를 맞춘다.', eq: "n₂ = RMSNorm(x')", shape: `(1×${D})`,
+    items: [[V(R.x_mid), "x'"], [V(R.n2), 'n₂']] });
+  matmulStep({ stage, where, title: 'FFN 1: gate = n₂ × W_gate', dur: dur(first ? 22000 : 7000), W: R.W.gate, Wc: R.Wc.gate, wlabel: `W_gate (${D}×${HID}) 일부`,
+    x: V(R.n2), xlabel: 'n₂', y: V(R.gate), ylabel: `gate (${HID}칸으로 넓어짐)`, demo: first ? R.demo.gate : null, din: first ? R.demo.gate_in : null, ticks: 11,
+    caption: `FFN은 벡터를 <b>${HID}칸으로 넓혔다가</b> 다시 512칸으로 줄인다. 넓은 공간에서 여러 특징을 따로 계산할 수 있다. 행렬 모양만 다를 뿐 계산 방식은 Q 때와 같다: 출력 칸 하나 = 입력 512칸과 W 한 줄의 내적.`,
+    eq: 'gate_j = Σᵢ n₂ᵢ · W_gate[j, i]', shape: `(1×${D}) · (${D}×${HID}) → (1×${HID})` });
+  matmulStep({ stage, where, title: 'FFN 2: up = n₂ × W_up', dur: dur(first ? 8000 : 5000), W: R.W.up, Wc: R.Wc.up, wlabel: `W_up (${D}×${HID}) 일부`,
+    x: V(R.n2), xlabel: 'n₂', y: V(R.up), ylabel: `up (${HID}칸)`, ticks: 11,
+    caption: '같은 입력에 다른 행렬을 곱해 두 번째 넓은 벡터를 만든다.', eq: 'up = n₂ · W_up', shape: `(1×${D}) · (${D}×${HID}) → (1×${HID})` });
+  vecStep({ stage, where, title: 'SwiGLU: 문을 열고 닫기', dur: dur(first ? 10000 : 5000),
+    caption: 'gate에 SiLU(음수는 거의 0으로 누르고 양수는 통과시키는 곡선)를 씌워 <b>문</b>으로 쓰고, up에 칸끼리 곱한다. 문이 닫힌(0에 가까운) 칸의 정보는 버려진다. 이것이 FFN의 비선형성이다 — 이게 없으면 행렬곱을 몇 번 해도 행렬곱 하나와 같다.',
+    eq: 'h = SiLU(gate) ⊙ up,  SiLU(z) = z / (1 + e^{−z})', shape: `(1×${HID}) ⊙ (1×${HID})`,
+    items: [[V(R.gate), 'gate'], [V(R.up), 'up'], [V(R.act), 'h = SiLU(gate) ⊙ up']] });
+  matmulStep({ stage, where, title: 'FFN 3: down = h × W_down', dur: dur(first ? 8000 : 5000), W: R.W.down, Wc: R.Wc.down, wlabel: `W_down (${HID}×${D}) 일부`,
+    x: V(R.act), xlabel: `h (${HID}칸)`, y: V(R.down), ylabel: `FFN 출력 (다시 ${D}칸)`, ticks: 8,
+    caption: '넓힌 벡터를 다시 512칸으로 줄인다. 이번엔 출력 칸 하나가 1408칸짜리 내적이다.', eq: 'f = h · W_down', shape: `(1×${HID}) · (${HID}×${D}) → (1×${D})` });
+  vecStep({ stage, where, title: `층 ${li + 1} 끝: 다시 더하기`, dur: dur(6000),
+    caption: `FFN 결과도 더하면 층 ${li + 1}이 끝난다. 이 벡터가 다음 층의 입력이다.`, eq: "x_out = x' + f", shape: `‖x_out‖ = ${R.norm}`,
+    items: [[V(R.x_mid), "x'"], [V(R.down), '+ f (FFN 출력)'], [V(R.x_out), `= 층 ${li + 1} 출력`]] });
+}
+
+function fastLayers(a, b) {
+  for (let li = a; li <= b; li++) {
+    const R = T.layers[li];
+    add({ stage: 'fast', where: `층 ${li + 1} / ${L}`, title: `층 ${li + 1}: 같은 계산을 빠르게`, dur: 1400,
+      caption: `층 3부터 ${b + 1}까지는 방금 본 계산(정규화 → Q·K·V → 헤드별 점수 → softmax → 가중합 → W_o → 더하기 → 정규화 → gate·up → SiLU → down → 더하기)을 <b>행렬만 바꿔서 그대로</b> 반복한다. 층마다 행렬곱 7번(512×512 네 번, 512×1408 세 번)이 지나간다. 아래 막대는 벡터 크기 ‖x‖가 층을 지나며 커지는 모습이다.`,
+      eq: `x ← x + Attn(Norm(x)),  x ← x + FFN(Norm(x))   [층 ${li + 1}]`, shape: `‖x‖: ${R.norm}`,
+      enter(v) {
+        const fl = el('div', 'fastlist'); for (let i = 0; i < L; i++) { const c = el('div', i < li ? 'done' : i === li ? 'now' : '', String(i + 1)); fl.append(c); } v.append(fl);
+        this.a = strip(V(R.x_in), `층 ${li + 1} 입력`); this.o = strip(V(R.x_mid), '+ 어텐션', { empty: true }); this.f = strip(V(R.x_out), '+ FFN = 출력', { empty: true });
+        v.append(this.a.box, this.o.box, this.f.box);
+        const mini = el('div', 'mini'); const mx = Math.max(...T.layers.map(l => l.norm)); T.layers.forEach((l, i) => { const d = el('div'); d.style.height = (i <= li ? l.norm / mx * 100 : 0) + '%'; d.title = `층 ${i + 1}: ${l.norm}`; mini.append(d); });
+        v.append(el('div', 'lab', '층별 ‖x‖'), mini); this.last = -1;
+      },
+      update(p) { const k = p < 0.35 ? 0 : p < 0.7 ? 1 : 2; if (k !== this.last) { this.last = k; this.o.draw(k >= 1 ? null : 0); this.f.draw(k >= 2 ? null : 0); } } });
+  }
+}
+
+const det = M.detail;
+detailLayer(0);
+detailLayer(1);
+fastLayers(2, L - 2);
+detailLayer(L - 1);
+
+// ── 출력
+const F = T.final, xf = V(F.xf);
+vecStep({ stage: 'head', where: '출력', title: '최종 RMSNorm', dur: 5000,
+  caption: `${L}개 층을 다 지난 마지막 위치의 벡터를 한 번 더 정규화한다. 이 512칸 안에 "다음에 무슨 토큰이 올지"에 대한 정보가 담겨 있다.`, eq: 'z = RMSNorm(x_L)', shape: `(1×${D})`,
+  items: [[V(T.layers[L - 1].x_out), `층 ${L} 출력`], [xf, 'z']] });
+add({ stage: 'head', where: '출력', title: '출력층: 모든 토큰과 내적', dur: 22000,
+  caption: `z를 사전의 <b>${M.vocab.toLocaleString()}개 토큰 벡터 하나하나와 내적</b>한다. 이 모델은 출력층에 ${M.tied ? '<b>임베딩 행렬 E를 그대로</b>' : '별도 행렬을'} 쓴다${M.tied ? ' — 입력에서 번호를 벡터로 바꾼 표로, 이번엔 벡터를 번호별 점수로 바꾸는 것' : ''}. 내적 값(logit)이 클수록 그 토큰이 다음에 올 만하다는 뜻이다. 아래 숫자는 점수가 가장 높은 토큰 3개의 실제 계산이다.`,
+  eq: 'logit_v = z · E[v]   (v = 0 … ' + (M.vocab - 1) + ')', shape: `(1×${D}) · (${D}×${M.vocab}) → (1×${M.vocab})`,
+  enter(v) {
+    const r = el('div', 'row'); r.append(matrix(T.E, `E (${M.vocab}×${D})${NUM ? ' — 줄 번호 = 토큰 id' : ' 일부'}`, T.Ec)); const right = el('div', 'grow'); right.append(strip(xf, 'z').box); r.append(right); v.append(r);
+    const dbox = el('div', 'dot'); this.t = [];
+    F.head_demo.forEach(hd => { const line = el('div'); line.append(el('span', 'small', `logit[${vis(hd.p)}] = `)); for (let i = 0; i < 6; i++) { const t = el('span', 't', `${fmt(F.xf_demo[i])}×${fmt(hd.w[i])}`); line.append(t, document.createTextNode(' + ')); this.t.push(t); } const rest = el('span', 't', `… 나머지 ${D - 6}항`); const res = el('span', 't res', ` = ${fmt(hd.y, 3)}`); line.append(rest, res); this.t.push(rest, res); dbox.append(line); });
+    v.append(dbox);
+    v.append(el('div', 'lab', `<b>${M.vocab.toLocaleString()}개 토큰 전체의 logit 분포</b> (가로: logit ${F.logit_range[0]} ~ ${F.logit_range[1]}, 세로: 토큰 수)`));
+    this.h = el('div', 'mini'); this.h.style.height = '70px'; const mx = Math.max(...F.logit_hist); this.hb = F.logit_hist.map(c => { const d = el('div'); this.h.append(d); return [d, Math.sqrt(c / mx) * 100]; }); v.append(this.h);
+    v.append(el('div', 'small', '오른쪽 끝 소수의 토큰만 점수가 높다. 대부분의 토큰은 "다음에 올 리 없다"로 판정된다. (세로축은 √로 눌러 그렸다)')); this.last = -1;
+  },
+  update(p) { const n = this.t.length, k = Math.floor(Math.min(1, p / 0.6) * n); this.t.forEach((t, i) => t.classList.toggle('on', i < k)); const q = p < 0.6 ? 0 : (p - 0.6) / 0.4, b = Math.floor(q * 6); if (b !== this.last) { this.last = b; if (b) tick(); this.hb.forEach(([d, h], i) => d.style.height = (i / this.hb.length < q ? h : 0) + '%'); } } });
+
+const TOPN = 10;
+function barRows(v, list, key, fmtv, pickIdx) {
+  const bars = el('div', 'bars'); const rows = list.map((t, i) => { const r = el('div', 'brow' + (i === pickIdx ? ' pick' : '')); r.innerHTML = `<span class="tk">${vis(t.p)}</span><span class="bb"><div></div></span><span class="v"></span>`; bars.append(r); return r; }); v.append(bars); return rows;
+}
+add({ stage: 'soft', where: '출력', title: `상위 ${M.top_k}개만 남기고 온도로 나누기`, dur: 12000,
+  caption: `엉뚱한 토큰이 뽑히지 않게 logit이 큰 <b>상위 ${M.top_k}개</b>만 남긴다(top-k). 그리고 온도 ${M.temp}로 나눈다. 온도가 1보다 작으면 점수 차이가 벌어져 1등이 더 유리해진다(더 보수적인 답). 아래는 상위 ${TOPN}개.`,
+  eq: `s = logit / ${M.temp}`, shape: `${M.vocab} → ${M.top_k}개`,
+  enter(v) { this.r = barRows(v, F.top.slice(0, TOPN)); this.last = -1; },
+  update(p) { const q = Math.min(1, p * 1.5), mx = F.top[0].scaled; const b = q < 0.5 ? 0 : 1; this.r.forEach((r, i) => { const t = F.top[i], val = q < 0.5 ? t.logit : t.scaled; r.querySelector('.bb>div').style.width = (val / mx * 100) + '%'; r.querySelector('.v').textContent = fmt(val, 2); }); if (b !== this.last) { this.last = b; tick(); } } });
+add({ stage: 'soft', where: '출력', title: 'softmax: 점수를 확률로', dur: 16000,
+  caption: `어텐션에서 본 softmax를 한 번 더 쓴다. e^s로 바꾸고 ${M.top_k}개 합으로 나누면 확률이 된다. 1등 <b>${vis(F.top[0].p)}</b>가 ${(F.top[0].prob * 100).toFixed(1)}%, 2등 <b>${vis(F.top[1].p)}</b>가 ${(F.top[1].prob * 100).toFixed(1)}%다. 나머지 ${M.top_k - 2}개를 다 합쳐도 ${((1 - F.top[0].prob - F.top[1].prob) * 100).toFixed(1)}%뿐이다.`,
+  eq: `P(v) = e^{s_v} / Σ e^{s}   (상위 ${M.top_k}개)`, shape: `합 = 1`,
+  enter(v) {
+    this.r = barRows(v, F.top.slice(0, TOPN));
+    const e0 = Math.exp(F.top[0].scaled - F.top[0].scaled), e1 = Math.exp(F.top[1].scaled - F.top[0].scaled);
+    v.append(el('div', 'small', `예: e^(${fmt(F.top[1].scaled, 2)} − ${fmt(F.top[0].scaled, 2)}) = ${e1.toFixed(3)} — 2등은 1등보다 ${e1.toFixed(3)}배 가능성이 있다. (모든 토큰에서 같은 수를 빼도 비율은 그대로라 1등 점수를 빼서 계산한다.)`));
+    this.last = -1;
+  },
+  update(p) { const q = Math.min(1, p * 1.4), mx = F.top[0].scaled; const b = Math.floor(q * 4); this.r.forEach((r, i) => { const t = F.top[i], w = (1 - q) * t.scaled / mx + q * t.prob; r.querySelector('.bb>div').style.width = (w * 100) + '%'; r.querySelector('.v').textContent = q < 1 ? '' : (t.prob * 100).toFixed(2) + '%'; }); if (b !== this.last) { this.last = b; tick(); } } });
+const PAL = ['#2f6fde', '#d9483b', '#1f8a4c', '#a855f7', '#d97706', '#0891b2', '#64748b'];
+add({ stage: 'sample', where: '출력', title: '확률대로 하나 뽑기', dur: 14000,
+  caption: `확률을 한 줄로 이어 붙이고(누적), 0~1 사이 <b>난수</b> 하나를 던져 그 자리에 있는 토큰을 고른다. 확률이 큰 토큰이 차지하는 구간이 넓으니 자주 뽑히지만, 2등도 ${(F.top[1].prob * 100).toFixed(1)}% 확률로 뽑힐 수 있다. 이번 난수는 <b>u = ${F.u}</b>다. ${F.u < F.top[0].prob ? `${(F.top[0].prob).toFixed(3)}보다 작으니 1등 구간에 떨어진다.` : ''} 같은 질문에도 답이 매번 조금씩 다른 이유가 이것이다.`,
+  eq: `u = ${F.u} → 누적 확률이 u를 처음 넘는 토큰`, shape: `top-${M.top_k} 중 ${F.pick + 1}번째`,
+  enter(v) {
+    const cum = el('div', 'cum'); let other = 1;
+    F.top.slice(0, 5).forEach((t, i) => { const d = el('div', '', t.prob > 0.04 ? vis(t.p) + ' ' + (t.prob * 100).toFixed(1) + '%' : ''); d.style.width = (t.prob * 100) + '%'; d.style.background = PAL[i]; cum.append(d); other -= t.prob; });
+    const o = el('div', '', ''); o.style.width = (Math.max(0, other) * 100) + '%'; o.style.background = PAL[6]; cum.append(o);
+    this.mk = el('div', 'marker'); cum.append(this.mk); v.append(el('div', 'lab', '누적 확률 0 ─────────────── 1'), cum);
+    this.res = el('div', 'stage-title'); this.res.style.marginTop = '14px'; v.append(this.res); this.last = -1;
+  },
+  update(p) {
+    const q = Math.min(1, p / 0.6), wob = q < 1 ? (Math.sin(q * 18) * 0.5 + 0.5) * (1 - q) + F.u * q : F.u;
+    this.mk.style.left = (wob * 100) + '%';
+    const b = Math.floor(q * 10); if (b !== this.last) { this.last = b; tick(); }
+    this.res.innerHTML = q < 1 ? '' : `뽑힌 토큰: <span style="color:var(--ok)">${vis(F.token.p)}</span> <span class="small">(id ${F.token.id}, 확률 ${(F.top[F.pick].prob * 100).toFixed(1)}%)</span>`;
+    setOut(q < 1 ? 0 : 1);
+  } });
+add({ stage: 'out', where: '출력', title: '다음 토큰도 같은 방식으로', dur: 9000 + T.rest.length * 500,
+  caption: `뽑힌 <b>${vis(F.token.p)}</b>를 입력 끝에 붙이고 처음부터 다시 계산하면 그다음 토큰이 나온다. 실제로는 앞 위치들의 k·v를 저장해 두고(KV 캐시) 새 토큰 하나만 ${L}개 층을 지나게 한다. 지금까지 본 과정 전체가 토큰 하나마다 반복된다. 아래는 같은 방식으로 이어서 뽑은 실제 결과다.`,
+  eq: '[프롬프트, 목] → 모델 → 다음 토큰 → …', shape: `토큰 하나 = 행렬곱 ${L * 7 + 1}번 + softmax`,
+  enter(v) { this.w = el('div', 'tokens'); this.t = T.rest.map(t => { const e = el('span', 'tok', vis(t.p)); this.w.append(e); return e; }); v.append(this.w); this.last = -1; },
+  update(p) { const q = Math.max(0, (p - 0.15) / 0.85), k = Math.floor(q * (T.rest.length + 0.999)); if (k !== this.last) { this.last = k; if (k) tick(); this.t.forEach((e, i) => e.classList.toggle('on', i < k)); setOut(1 + k); } } });
+
+function setOut(k) {
+  const all = [F.token].concat(T.rest).slice(0, k);
+  $('out').innerHTML = all.length ? `<span class="gen">${esc(all.map(t => t.p).join(''))}</span>` : '<span class="small">아직 없음</span>';
+}
+
+// ── 흐름도
+const STAGES = [['tok', '토큰화'], ['emb', '임베딩'], ['L0', '층 1'], ['L1', '층 2'], ['fast', `층 3~${L - 1}`], ['L' + (L - 1), `층 ${L}`], ['head', '출력층'], ['soft', 'softmax'], ['sample', '샘플링'], ['out', '출력 토큰']];
+const flow = $('flow'), chips = {};
+STAGES.forEach(([k, n], i) => { const c = el('span', 'chip', n); c.onclick = () => go(S.findIndex(s => s.stage === k), 0); flow.append(c); chips[k] = c; if (i < STAGES.length - 1) flow.append(el('span', 'arrow', '→')); });
+
+// ── 재생기
+const total = S.reduce((a, s) => a + s.dur, 0), starts = []; S.reduce((a, s, i) => (starts[i] = a, a + s.dur), 0);
+let cur = -1, t0 = 0, playing = false, speed = 1, lastTs = 0;
+function go(i, p) {
+  i = Math.max(0, Math.min(S.length - 1, i));
+  if (i !== cur) {
+    cur = i; const s = S[i], v = $('viz'); v.innerHTML = '';
+    $('where').textContent = s.where; $('title').textContent = s.title; $('caption').innerHTML = s.caption || ''; $('eq').textContent = s.eq || ''; $('shape').textContent = s.shape || '';
+    const si = STAGES.findIndex(([k]) => k === s.stage);
+    STAGES.forEach(([k], j) => { chips[k].classList.toggle('now', j === si); chips[k].classList.toggle('done', j < si); });
+    if (s.stage !== 'sample' && s.stage !== 'out') setOut(0);
+    s.enter(v);
+  }
+  t0 = p * S[i].dur; render();
+}
+function render() {
+  const s = S[cur], p = Math.min(1, t0 / s.dur); s.update(p);
+  const el2 = starts[cur] + t0; $('progbar').style.width = (el2 / total * 100) + '%';
+  const sec = x => `${Math.floor(x / 60000)}:${String(Math.floor(x / 1000) % 60).padStart(2, '0')}`;
+  $('clock').textContent = `${sec(el2 / speed)} / ${sec(total / speed)}`;
+}
+function frame(ts) {
+  if (!playing) return;
+  const dt = lastTs ? ts - lastTs : 0; lastTs = ts; t0 += dt * speed;
+  if (t0 >= S[cur].dur) { if (cur === S.length - 1) { t0 = S[cur].dur; render(); setPlay(false); return; } go(cur + 1, 0); } else render();
+  requestAnimationFrame(frame);
+}
+function setPlay(on) { playing = on; $('play').textContent = on ? '⏸ 일시정지' : (cur === S.length - 1 && t0 >= S[cur].dur ? '↺ 처음부터' : '▶ 재생'); if (on) { lastTs = 0; requestAnimationFrame(frame); } }
+$('play').onclick = () => { if (!playing && cur === S.length - 1 && t0 >= S[cur].dur) go(0, 0); setPlay(!playing); };
+$('next').onclick = () => { go(cur + 1, 0); };
+$('prev').onclick = () => { go(t0 > 800 ? cur : cur - 1, 0); };
+$('speed').onchange = e => { speed = +e.target.value; render(); };
+$('sound').onchange = e => { tickOn = e.target.checked; };
+document.addEventListener('keydown', e => { if (e.target.tagName === 'SELECT') return; if (e.code === 'Space') { e.preventDefault(); $('play').click(); } if (e.code === 'ArrowRight') go(cur + 1, 0); if (e.code === 'ArrowLeft') go(cur - 1, 0); });
+
+$('meta').textContent = `${M.model} · 파라미터 ${(M.params / 1e6).toFixed(1)}M · ${L}층 · ${D}차원 · 헤드 ${H}개 · FFN ${HID}칸 · 사전 ${M.vocab.toLocaleString()}개 · 모든 숫자는 실제 체크포인트로 계산한 값`;
+$('promptline').innerHTML = `질문: ${esc(M.prompt)}`;
+$('foot').textContent = `visualize/trace_75m.py로 생성. 손으로 따라 계산한 logit과 모델 forward의 차이 ${F.diff.toExponential(1)}. 총 ${S.length}단계, 1배속 약 ${Math.round(total / 60000)}분. 스페이스: 재생/정지, ←/→: 단계 이동.`;
+if (NUM) { $('legendcard').innerHTML = '<h3>숫자 읽는 법</h3><p class="small" style="margin:0">[ ] 하나가 벡터 하나다. 512개 숫자를 다 쓸 수 없어 <b>앞 6개와 마지막 2개</b>만 쓰고 가운데는 …로 줄였다. 표는 행렬의 왼쪽 위 모서리와 마지막 행·열이고, ⋯ ⋮ 자리는 생략한 값이다. 모든 숫자는 실제 체크포인트로 계산한 값을 소수 셋째 자리까지 쓴 것이다. 흐리게 보이는 숫자는 아직 계산 전이다.</p>'; document.title += ' (숫자판)'; }
+if (!NUM) { const lg = $('legend'), la = new Float32Array(120); for (let i = 0; i < 120; i++) la[i] = (i - 59.5) / 59.5; paint(lg, la, 120, 1, null, 1); }
+window.__player = { S, go, total, get cur() { return cur; } };
+go(0, 0);
+})();
+</script>
+</body>
+</html>
