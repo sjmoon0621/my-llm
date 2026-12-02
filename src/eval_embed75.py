@@ -56,15 +56,16 @@ def ranks(doc_vecs, titles, qv, k=20):
     return out
 
 
-def encode_ours(model, tok, texts, prefix, max_len, dev, bs=32):
+def encode_ours(model, tok, texts, prefix, max_len, dev, bs=32, use_amp=False, dyn_pad=False):
     model.eval()
     order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
     vecs = np.zeros((len(texts), model.tok_emb.weight.shape[1]), dtype=np.float32)
-    with torch.no_grad():
+    amp_ok = bool(use_amp and str(dev).startswith('cuda'))
+    with torch.no_grad(), torch.amp.autocast('cuda', dtype=torch.float16, enabled=amp_ok):
         for s in range(0, len(order), bs):
             ids = order[s:s + bs]
-            idx, mask = batch_ids(tok, [texts[i] for i in ids], prefix, max_len, dev)
-            vecs[ids] = embed(model, idx, mask).cpu().numpy()
+            idx, mask = batch_ids(tok, [texts[i] for i in ids], prefix, max_len, dev, dyn_pad=dyn_pad)
+            vecs[ids] = embed(model, idx, mask).float().cpu().numpy()
     return vecs
 
 
@@ -90,17 +91,29 @@ def main():
     ap.add_argument('--base', help='대조학습 전 체크포인트 (기준점)')
     ap.add_argument('--n-random', type=int, default=20000, help='gold 외 무작위 문서 수, 0이면 전량')
     ap.add_argument('--eval', default=os.path.join(ROOT, 'data/sft/wiki_gold_eval_v2.jsonl'))
+    ap.add_argument('--inp', default=os.path.join(ROOT, 'data/wikisum/embed_input.jsonl'), help='embed_input.jsonl 경로')
     ap.add_argument('--seed', type=int, default=0)
-    ap.add_argument('--ours-vecs', help='embed_ours.py가 만든 폴더(vecs.npy·ids.npy). 주면 75M 문서를 다시 인코딩하지 않는다')
+    ap.add_argument('--ours-vecs', help='embed_ours.py가 만든 폴더(vecs.npy·ids.npy). 주면 문서를 다시 인코딩하지 않는다')
     ap.add_argument('--tag', help='주면 --ckpt 폴더에 eval_<tag>.txt(표)와 eval_<tag>_rows.jsonl(문항별 정답 순위)을 남긴다')
     ap.add_argument('--doc-override', help='제목→summary로 본문을 바꿀 jsonl (다시 쓴 토막글)')
+    ap.add_argument('--no-kure', action='store_true', help='KURE 비교 생략 (sentence-transformers 없는 환경용)')
+    ap.add_argument('--name', default='75M', help='표시 이름 (예: 75M, 400M)')
+    ap.add_argument('--batch-size', type=int, default=32)
+    ap.add_argument('--device', default='auto', choices=('auto', 'cuda', 'mps', 'cpu'))
+    ap.add_argument('--amp', default='auto', choices=('auto', 'on', 'off'))
+    ap.add_argument('--dyn-pad', action='store_true')
     a = ap.parse_args()
-    dev = 'mps' if torch.backends.mps.is_available() else 'cpu'
+    dev = (a.device if a.device != 'auto' else
+           'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
+    use_amp = (a.amp == 'on') or (a.amp == 'auto' and dev.startswith('cuda'))
+    if use_amp and not dev.startswith('cuda'):
+        use_amp = False
     rows = [json.loads(l) for l in open(a.eval, encoding='utf-8')]
     gold = set(t for r in rows for t in r['gold'])
 
+    inp_path = a.inp if os.path.isabs(a.inp) else os.path.join(ROOT, a.inp)
     docs = []
-    for line in open(os.path.join(ROOT, 'data/wikisum/embed_input.jsonl'), encoding='utf-8'):
+    for line in open(inp_path, encoding='utf-8'):
         r = json.loads(line)
         if a.ours_vecs:
             r['text'] = ''
@@ -122,31 +135,35 @@ def main():
         os.path.basename(a.eval), len(rows), len(sel), sum(t in gold for t in titles), a.n_random or '전량', n_over)]
     out.append('{:<8} {:<10} {:>4} '.format('방식', '묶음', 'n') + ''.join('{:>8}'.format('R@{}'.format(k)) for k in KS) + '{:>8}'.format('MRR'))
 
-    from sentence_transformers import SentenceTransformer
-    kure_all = np.load(os.path.join(ROOT, 'data/wikisum/kure/vecs.npy'), mmap_mode='r')
-    kure_docs = np.asarray(kure_all[sel], dtype=np.float32)
-    kure = SentenceTransformer('nlpai-lab/KURE-v1', device=dev)
-    kq = kure.encode([r['q'] for r in rows], normalize_embeddings=True, convert_to_numpy=True).astype(np.float32)
-    ranked_all = {'KURE': ranks(kure_docs, titles, kq)}
-    report('KURE', rows, ranked_all['KURE'], out)
-    del kure
-    if dev == 'mps':
-        torch.mps.empty_cache()
+    ranked_all = {}
+    if not a.no_kure:
+        from sentence_transformers import SentenceTransformer
+        kure_all = np.load(os.path.join(ROOT, 'data/wikisum/kure/vecs.npy'), mmap_mode='r')
+        kure_docs = np.asarray(kure_all[sel], dtype=np.float32)
+        kure = SentenceTransformer('nlpai-lab/KURE-v1', device=dev)
+        kq = kure.encode([r['q'] for r in rows], normalize_embeddings=True, convert_to_numpy=True).astype(np.float32)
+        ranked_all['KURE'] = ranks(kure_docs, titles, kq)
+        report('KURE', rows, ranked_all['KURE'], out)
+        del kure
+        if dev == 'mps':
+            torch.mps.empty_cache()
 
-    for name, path in (('75M전', a.base), ('75M', a.ckpt)):
+    for name, path in ((a.name + '전', a.base), (a.name, a.ckpt)):
         if not path:
             continue
         ck, tok, model = load_base(os.path.join(ROOT, path) if not os.path.isabs(path) else path, dev)
         e = ck.get('embed') or dict(q_prefix='질문: ', d_prefix='문서: ', q_len=64, d_len=256)
         t0 = time.time()
-        if a.ours_vecs and name == '75M':
-            vd = os.path.join(ROOT, a.ours_vecs)
+        if a.ours_vecs and name == a.name:
+            vd = a.ours_vecs if os.path.isabs(a.ours_vecs) else os.path.join(ROOT, a.ours_vecs)
             assert np.array_equal(np.load(os.path.join(vd, 'ids.npy'))[sel], np.array([docs[i]['id'] for i in sel])), 'ids 순서 불일치'
             dv = np.asarray(np.load(os.path.join(vd, 'vecs.npy'), mmap_mode='r')[sel], dtype=np.float32)
         else:
-            dv = encode_ours(model, tok, texts, e['d_prefix'], e['d_len'], dev)
+            dv = encode_ours(model, tok, texts, e['d_prefix'], e['d_len'], dev, bs=a.batch_size,
+                             use_amp=use_amp, dyn_pad=a.dyn_pad)
         sec = max(time.time() - t0, 1e-9)
-        qv = encode_ours(model, tok, [r['q'] for r in rows], e['q_prefix'], e['q_len'], dev)
+        qv = encode_ours(model, tok, [r['q'] for r in rows], e['q_prefix'], e['q_len'], dev, bs=a.batch_size,
+                         use_amp=use_amp, dyn_pad=a.dyn_pad)
         ranked_all[name] = ranks(dv, titles, qv)
         report(name, rows, ranked_all[name], out)
         out.append('  ({} 문서 인코딩 {}편 {:.0f}초 · {:.1f}편/초 · 67.3만 편 환산 {:.1f}시간)'.format(
@@ -157,7 +174,8 @@ def main():
     out.insert(1, '설정 ' + json.dumps(vars(a), ensure_ascii=False))
     print('\n'.join(out))
     if a.tag and a.ckpt:
-        d = os.path.dirname(os.path.join(ROOT, a.ckpt))
+        ckpt_abs = a.ckpt if os.path.isabs(a.ckpt) else os.path.join(ROOT, a.ckpt)
+        d = os.path.dirname(ckpt_abs)
         with open(os.path.join(d, 'eval_{}.txt'.format(a.tag)), 'w', encoding='utf-8') as f:
             f.write('\n'.join(out) + '\n')
         with open(os.path.join(d, 'eval_{}_rows.jsonl'.format(a.tag)), 'w', encoding='utf-8') as f:

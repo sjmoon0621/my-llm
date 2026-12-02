@@ -1,0 +1,22 @@
+{
+ "id": "sjmoon0621/embed-400m-pilot",
+ "title": "embed-400m-pilot",
+ "code_file": "embed-400m-pilot.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": true,
+ "keywords": [
+  "gpu"
+ ],
+ "dataset_sources": [
+  "sjmoon0621/sft-v2-400m",
+  "sjmoon0621/embed-400m-data"
+ ],
+ "kernel_sources": [],
+ "competition_sources": [],
+ "model_sources": [],
+ "machine_shape": "NvidiaTeslaT4"
+}
