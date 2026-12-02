@@ -269,17 +269,24 @@ def build_harness_session(lm, a):
 
 def generate_harness(sess, item, max_new):
     """최종 하네스 생성: Session(P1 + 400M Hybrid + 75M CrossRerank + 3문장 압축 + 도구)."""
+    from loop import ContextBudgetError, ToolProtocolError
+
     sess.gen['n'] = max_new
     cid = f"eval_{item['id']}"
     sess.set_history(cid, [])
-    text, tool_name = '', None
-    for ev in sess.step(item['prompt'], conversation_id=cid):
-        if ev[0] == 'tool' and ev[1]:
-            tool_name = ev[1]
-        elif ev[0] == 'done':
-            text = ev[1]
-    meta = sess.last_for(cid) or {}
+    text, tool_name, err = '', None, None
+    try:
+        for ev in sess.step(item['prompt'], conversation_id=cid):
+            if ev[0] == 'tool' and ev[1]:
+                tool_name = ev[1]
+            elif ev[0] == 'done':
+                text = ev[1]
+    except (ToolProtocolError, ContextBudgetError) as e:
+        err = str(e)
+    meta = dict(sess.last_for(cid) or {})
     meta['tool'] = tool_name
+    if err:
+        meta['error'] = err
     return text, meta
 
 
