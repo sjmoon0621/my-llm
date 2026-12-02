@@ -1,0 +1,22 @@
+{
+ "id": "sjmoon0621/rerank-75m",
+ "title": "rerank-75m",
+ "code_file": "rerank-75m.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": true,
+ "keywords": [
+  "gpu"
+ ],
+ "dataset_sources": [
+  "sjmoon0621/sft-v2-75m",
+  "sjmoon0621/rerank-75m-data"
+ ],
+ "kernel_sources": [],
+ "competition_sources": [],
+ "model_sources": [],
+ "machine_shape": "NvidiaTeslaT4"
+}
