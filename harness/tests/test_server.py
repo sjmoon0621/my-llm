@@ -162,6 +162,29 @@ class ServerCommandTests(unittest.TestCase):
         bad = self.post('/api/settings', {'settings': {'retriever': 'unknown'}})
         self.assertEqual(bad['code'], 400)
 
+    def test_system_prompt_setting_and_organizer_endpoints(self):
+        server.S['cfg']['db_path'] = os.path.join(self.tmp.name, 'state.sqlite3')
+        server.S['organizer'] = None
+        server.S['organizer_path'] = None
+        res = self.post('/api/settings', {'settings': {'system_prompt': '반말로 한 문장만 답해.'}})
+        self.assertEqual(res['code'], 200)
+        self.assertEqual(res['obj']['state']['system_prompt'], '반말로 한 문장만 답해.')
+
+        org = server._get_organizer()
+        org('memo', 'add 테스트 메모')
+        org('schedule', 'add 내일 오후 3시 | 테스트 일정')
+        mid = org.list_memos()[0]['id']
+        eid = org.list_events()[0]['id']
+        done_res = self.post('/api/organizer/event/done', {'id': eid, 'done': True})
+        self.assertEqual(done_res['code'], 200)
+        self.assertTrue(done_res['obj']['events'][0]['done'])
+        del_ev = self.post('/api/organizer/event/delete', {'id': eid})
+        self.assertEqual(del_ev['code'], 200)
+        self.assertEqual(del_ev['obj']['events'], [])
+        del_memo = self.post('/api/organizer/memo/delete', {'id': mid})
+        self.assertEqual(del_memo['code'], 200)
+        self.assertEqual(del_memo['obj']['memos'], [])
+
     def test_resume_rejects_ambiguous_title(self):
         self.store.create_conversation('one', '같은 제목')
         self.store.create_conversation('two', '같은 제목')

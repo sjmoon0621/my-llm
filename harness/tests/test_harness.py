@@ -689,6 +689,71 @@ class HarnessTests(unittest.TestCase):
             self.assertIn('제21대 대통령', hits[0][1], '개요 질문은 저서 목록 대신 첫 문단을 반환한다')
             hy.close()
 
+    def test_router_avoids_ranges_phones_and_supports_korean_arith_and_clock_particles(self):
+        self.assertEqual(route('2024-2025 시즌 우승팀은?'), None)
+        self.assertEqual(route('010-1234-5678로 전화해'), None)
+        self.assertEqual(route('1-2학년 학생 수는?'), None)
+        self.assertEqual(route('100-200원짜리 과자'), None)
+        self.assertEqual(route('12 곱하기 34는?'), ('calc', '12*34'))
+        self.assertEqual(calc('12*34'), '408')
+        self.assertEqual(route('100 나누기 4 알려줘'), ('calc', '100/4'))
+        self.assertEqual(route('오늘이 며칠이야?'), ('clock', ''))
+        self.assertEqual(route('지금은 몇 시야?'), ('clock', ''))
+
+    def test_system_prompt_prepends_only_when_supported(self):
+        lm = ScriptedLM('forced', [([ord('응')], 1003)], block=256)
+        lm.special['system'] = 1007
+        sess = Session(lm, router=lambda *a, **k: 'none')
+        sess.gen['n'] = 8
+        sess.system_prompt = '반말로 답해.'
+        list(sess.step('안녕'))
+        expected_prefix = [1007] + lm.tok.encode('반말로 답해.') + [1001]
+        self.assertEqual(lm.calls[0]['ids'][:len(expected_prefix)], expected_prefix)
+        self.assertIn('<|system|>반말로 답해.', sess.last['prompt_display'])
+
+        # <|system|>이 없는 구형 체크포인트에서는 조용히 생략한다
+        old_lm = ScriptedLM('forced', [([ord('응')], 1003)], block=256)
+        old_sess = Session(old_lm, router=lambda *a, **k: 'none')
+        old_sess.gen['n'] = 8
+        old_sess.system_prompt = '반말로 답해.'
+        list(old_sess.step('안녕'))
+        self.assertEqual(old_lm.calls[0]['ids'][0], old_lm.special['user'])
+        self.assertNotIn('<|system|>', old_sess.last['prompt_display'])
+
+    def test_pytorch_lm_kv_prefix_reuse_matches_fresh_forward(self):
+        import torch
+        from gen import LM
+        from model_v2 import GPTv2
+
+        torch.manual_seed(0)
+        cfg = dict(arch='v2', n_layer=2, n_embd=32, n_head=4, block_size=64, vocab_size=64, qk_norm=True)
+        model = GPTv2(cfg, drop=0.0).eval()
+        lm = object.__new__(LM)
+        lm.model, lm.cfg, lm.dev, lm.tdev, lm.block = model, cfg, 'cpu', 'cpu', 64
+        lm.special = {'user': 1, 'assistant': 2, 'eot': 3, 'system': 4}
+        lm._kv_ids, lm._kv_caches = [], None
+
+        prefix = [4, 10, 11, 12, 1, 20, 21, 2]
+        with torch.no_grad():
+            st1 = lm._start()
+            _ = lm._step(st1, prefix)
+            # 1) prefix + [30] : KV prefix 재사용 경로
+            st2 = lm._start()
+            lg_reused = lm._step(st2, prefix + [30])
+            # 2) 캐시 초기화 후 전체 재계산
+            lm._kv_ids, lm._kv_caches = [], None
+            st3 = lm._start()
+            lg_fresh = lm._step(st3, prefix + [30])
+        self.assertLess((lg_reused - lg_fresh).abs().max().item(), 1e-4)
+        # 3) 앞부분 일부만 겹칠 때(분기)도 정확히 일치해야 한다
+        with torch.no_grad():
+            st4 = lm._start()
+            lg_branch = lm._step(st4, prefix[:5] + [40, 41])
+            lm._kv_ids, lm._kv_caches = [], None
+            st5 = lm._start()
+            lg_branch_fresh = lm._step(st5, prefix[:5] + [40, 41])
+        self.assertLess((lg_branch - lg_branch_fresh).abs().max().item(), 1e-4)
+
 
 if __name__ == '__main__':
     unittest.main()

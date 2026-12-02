@@ -36,6 +36,7 @@ class Session:
         self.rag_min = 25.0
         self.rag_k = 1
         self.rag_compress = 0          # 0이면 원문 문단 전체, >0이면 질문과 겹치는 상위 N문장만
+        self.system_prompt = ''        # <|system|> 지원 체크포인트에서만 프롬프트 맨 앞에 붙인다
         self.keep_turns = 0
         self.gen = dict(n=300, temp=0.7, top_k=50, rep=1.2)
         self.mode = getattr(lm, 'tool_mode', None) or 'legacy'
@@ -121,7 +122,20 @@ class Session:
     def execution_settings(self):
         return dict(gen=dict(self.gen), tools=dict(self.tools), rag_min=self.rag_min,
                     rag_k=self.rag_k, rag_compress=self.rag_compress,
-                    search_assist=self.search_assist, keep_turns=self.keep_turns)
+                    search_assist=self.search_assist, system_prompt=self.system_prompt,
+                    keep_turns=self.keep_turns)
+
+    def _active_system(self, execution):
+        raw = str(execution.get('system_prompt', self.system_prompt) or '').strip()
+        if not raw:
+            return ''
+        sp = getattr(self.lm, 'special', None) or {}
+        return raw if isinstance(sp.get('system'), int) else ''
+
+    def _system_ids(self, system_text):
+        if not system_text:
+            return []
+        return [self.lm.special['system']] + self.lm.tok.encode(system_text)
 
     @property
     def history(self):
@@ -222,16 +236,18 @@ class Session:
                 decision = dict(decision, reason=(str(decision.get('reason') or '') +
                                                   ' · legacy {} 인자 없음'.format(missing_tool)).strip(' ·'))
         user = self._compose(msg, tool, arg, result)
+        sys_text = self._active_system(execution)
+        sys_ids = self._system_ids(sys_text)
         history = self.history_for(conversation_id)
         keep = execution['keep_turns']
         turns = history[-2 * keep:] if keep else []
-        ids = self.lm.encode_chat(turns + [('user', user)])
+        ids = sys_ids + self.lm.encode_chat(turns + [('user', user)])
         budget = self.lm.block - n
         while len(ids) > budget and turns:
             turns = turns[2:]
-            ids = self.lm.encode_chat(turns + [('user', user)])
+            ids = sys_ids + self.lm.encode_chat(turns + [('user', user)])
         if len(ids) > budget and tool == 'search':
-            result, user, ids = self._fit_search(msg, arg, result, turns, budget)
+            result, user, ids = self._fit_search(msg, arg, result, turns, budget, sys_ids=sys_ids)
         if len(ids) > budget:
             self._budget_error(len(ids), budget, n)
         yield ('tool', tool, arg, result)
@@ -244,10 +260,11 @@ class Session:
         self._check_cancel(cancel_event)
         text = self.lm.decode(out).strip()
         sec = time.time() - t0
+        shown_turns = ([('system', sys_text)] if sys_text else []) + turns + [('user', user)]
         self._remember(conversation_id, tool=tool, arg=arg, prompt_tokens=len(ids), gen_tokens=len(out),
-                       turns_used=len(turns) // 2, user_turn=user, prompt_turns=turns + [('user', user)],
-                       block=self.lm.block, ckpt=getattr(self.lm, 'ckpt', ''), mode=self.mode,
-                       decision=decision, sec=sec)
+                       turns_used=len(turns) // 2, user_turn=user, prompt_turns=shown_turns,
+                       system_prompt=sys_text, block=self.lm.block, ckpt=getattr(self.lm, 'ckpt', ''),
+                       mode=self.mode, decision=decision, sec=sec)
         yield ('done', text, len(out), sec)
         record_tool = dict(name=tool, arg=arg or '', result=result) if tool else None
         self._commit(conversation_id, msg, text, record_tool)
@@ -259,8 +276,9 @@ class Session:
         execution, gen, _ = self._settings(execution)
         keep = execution['keep_turns']
         records = list(self._records_for(conversation_id)[-keep:] if keep else [])
-        turn = self._auto_turn(records, msg, execution, gen, cancel_event) if self.mode == 'auto' \
-            else self._forced_turn(records, msg, execution, gen, cancel_event)
+        sys_text = self._active_system(execution)
+        turn = self._auto_turn(records, msg, execution, gen, cancel_event, sys_text) if self.mode == 'auto' \
+            else self._forced_turn(records, msg, execution, gen, cancel_event, sys_text)
         records, ids, tool, arg, result, decision, prefix_out, answer_n = turn
         yield ('tool', tool, arg, result)
         yield ('prompt', len(ids))
@@ -284,20 +302,20 @@ class Session:
         sec = time.time() - t0
         self._remember(conversation_id, tool=tool, arg=arg, prompt_tokens=len(ids), gen_tokens=len(out),
                        turns_used=len(records), user_turn=msg, prompt_turns=self._prompt_turns(records, msg),
-                       prompt_display=self._protocol_display(records, msg, tool, arg, result),
-                       block=self.lm.block, ckpt=getattr(self.lm, 'ckpt', ''), mode=self.mode,
-                       decision=decision, sec=sec)
+                       prompt_display=self._protocol_display(records, msg, tool, arg, result, sys_text),
+                       system_prompt=sys_text, block=self.lm.block, ckpt=getattr(self.lm, 'ckpt', ''),
+                       mode=self.mode, decision=decision, sec=sec)
         yield ('done', text, len(out), sec)
         record_tool = dict(name=tool, arg=arg or '', result=result) if tool else None
         self._commit(conversation_id, msg, text, record_tool)
 
-    def _forced_turn(self, records, msg, execution, gen, cancel_event):
+    def _forced_turn(self, records, msg, execution, gen, cancel_event, system_text=''):
         tool, arg, result, decision = self._select_tool(msg, execution, cancel_event)
         if tool is None:
-            records, ids = self._fit_plain_protocol(records, msg, gen['n'])
+            records, ids = self._fit_plain_protocol(records, msg, gen['n'], system_text)
             return records, ids, None, None, None, decision, [], gen['n']
         budget = self.lm.block - gen['n']
-        records, base = self._fit_plain_protocol(records, msg, gen['n'])
+        records, base = self._fit_plain_protocol(records, msg, gen['n'], system_text)
         generated_arg = tool in ('calc', 'memo', 'schedule') and not arg
         if generated_arg:
             call_head = [self.lm.special['tool']] + self.lm.tok.encode(tool)
@@ -327,7 +345,7 @@ class Session:
         else:
             call = self._encode_call(tool, arg)
         while True:
-            base = self._encode_protocol(records, msg)
+            base = self._encode_protocol(records, msg, system_text)
             ids = base + call + [self.lm.special['result']] + self.lm.tok.encode(
                 self._result_text(tool, result)) + [self.lm.special['end']]
             if len(ids) <= budget:
@@ -342,9 +360,9 @@ class Session:
             self._budget_error(len(ids), budget, gen['n'])
         return records, ids, tool, arg, result, decision, [], gen['n']
 
-    def _auto_turn(self, records, msg, execution, gen, cancel_event):
+    def _auto_turn(self, records, msg, execution, gen, cancel_event, system_text=''):
         budget = self.lm.block - gen['n']
-        records, base = self._fit_plain_protocol(records, msg, gen['n'])
+        records, base = self._fit_plain_protocol(records, msg, gen['n'], system_text)
         stop_state = {}
         first = list(self.lm.generate(base, n=1,
                                       stop={self.lm.special['end'], self.lm.special['eot'],
@@ -355,7 +373,7 @@ class Session:
             hits = self._assist_search(msg, execution, cancel_event)
             if hits:
                 return self._answer_with_tool(records, msg, 'search', msg, hits, self._encode_call('search', msg), gen,
-                                              {'backend': 'search-assist', 'label': 'search'})
+                                              {'backend': 'search-assist', 'label': 'search'}, system_text)
             remaining = (gen['n'] - len(first)) if (first and stop_state.get('exhausted') and gen['n'] > len(first)) else 0
             return records, base, None, None, None, None, first, remaining
         call_head = base + [self.lm.special['tool']]
@@ -401,12 +419,12 @@ class Session:
             self._check_cancel(cancel_event)
             result = self._compress_hits(arg, self.search(arg, execution['rag_k']), execution)
         call = [self.lm.special['tool']] + rest + [self.lm.special['end']]
-        return self._answer_with_tool(records, msg, name, arg, result, call, gen, None)
+        return self._answer_with_tool(records, msg, name, arg, result, call, gen, None, system_text)
 
-    def _answer_with_tool(self, records, msg, name, arg, result, call, gen, decision):
+    def _answer_with_tool(self, records, msg, name, arg, result, call, gen, decision, system_text=''):
         budget = self.lm.block - gen['n']
         while True:
-            base = self._encode_protocol(records, msg)
+            base = self._encode_protocol(records, msg, system_text)
             ids = base + call + [self.lm.special['result']] + self.lm.tok.encode(
                 self._result_text(name, result)) + [self.lm.special['end']]
             if len(ids) <= budget:
@@ -420,18 +438,19 @@ class Session:
                     return records, ids, name, arg, result, decision, [], gen['n']
             self._budget_error(len(ids), budget, gen['n'])
 
-    def _fit_plain_protocol(self, records, msg, n):
-        ids = self._encode_protocol(records, msg)
+    def _fit_plain_protocol(self, records, msg, n, system_text=''):
+        ids = self._encode_protocol(records, msg, system_text)
         budget = self.lm.block - n
         while len(ids) > budget and records:
             records = records[1:]
-            ids = self._encode_protocol(records, msg)
+            ids = self._encode_protocol(records, msg, system_text)
         if len(ids) > budget:
             self._budget_error(len(ids), budget, n)
         return records, ids
 
-    def _encode_protocol(self, records, msg):
-        sp, tok, ids = self.lm.special, self.lm.tok, []
+    def _encode_protocol(self, records, msg, system_text=''):
+        sp, tok = self.lm.special, self.lm.tok
+        ids = self._system_ids(system_text)
         for record in records:
             ids += [sp['user']] + tok.encode(record['user']) + [sp['assistant']]
             tool = record.get('tool')
@@ -447,8 +466,10 @@ class Session:
             ids += self.lm.tok.encode(' ' + arg)
         return ids + [self.lm.special['end']]
 
-    def _protocol_display(self, records, msg, tool, arg, result):
+    def _protocol_display(self, records, msg, tool, arg, result, system_text=''):
         parts = []
+        if system_text:
+            parts.append('<|system|>' + system_text)
         for record in records:
             parts += ['<|user|>' + record['user'], '<|assistant|>']
             old_tool = record.get('tool')
@@ -617,10 +638,11 @@ class Session:
         return self._select_tool(msg, execution or self.execution_settings())[:3]
 
     # ── legacy 검색 지문 맞춤
-    def _fit_search(self, msg, arg, result, turns, budget):
+    def _fit_search(self, msg, arg, result, turns, budget, sys_ids=()):
+        sys_ids = list(sys_ids or ())
         empty = [(t, '', s) for t, _, s in result]
         base_user = self._compose(msg, 'search', arg, empty)
-        base_ids = self.lm.encode_chat(turns + [('user', base_user)])
+        base_ids = sys_ids + self.lm.encode_chat(turns + [('user', base_user)])
         if len(base_ids) > budget:
             return empty, base_user, base_ids
         tokenized = [self.lm.tok.encode(x) for _, x, _ in result]
@@ -636,7 +658,7 @@ class Session:
                     text = self.lm.tok.decode(toks[:take])
                 fitted.append((title, text, score))
             user = self._compose(msg, 'search', arg, fitted)
-            return fitted, user, self.lm.encode_chat(turns + [('user', user)])
+            return fitted, user, sys_ids + self.lm.encode_chat(turns + [('user', user)])
 
         lo, hi, best = 0, sum(map(len, tokenized)), (empty, base_user, base_ids)
         while lo <= hi:

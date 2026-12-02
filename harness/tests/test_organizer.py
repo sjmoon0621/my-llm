@@ -51,6 +51,21 @@ class OrganizerTest(unittest.TestCase):
         self.assertLessEqual(len(listed), 300)
         self.assertTrue(listed.endswith('…'))
 
+    def test_ui_crud_for_memos_and_events(self):
+        self.org('memo', 'add 첫 메모')
+        self.org('schedule', 'add 내일 오후 3시 | 회의')
+        memos = self.org.list_memos()
+        events = self.org.list_events()
+        self.assertEqual(len(memos), 1)
+        self.assertEqual(len(events), 1)
+        self.assertFalse(events[0]['done'])
+        self.assertTrue(self.org.set_event_done(events[0]['id'], True))
+        self.assertTrue(self.org.list_events()[0]['done'])
+        self.assertTrue(self.org.delete_event(events[0]['id']))
+        self.assertEqual(self.org.list_events(), [])
+        self.assertTrue(self.org.delete_memo(memos[0]['id']))
+        self.assertEqual(self.org.list_memos(), [])
+
 
 class SearchAssistTest(unittest.TestCase):
     def run_turn(self, msg, score, first):

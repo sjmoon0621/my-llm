@@ -109,6 +109,9 @@ def main():
     saved_assist = _saved_setting(cfg['db_path'], 'search_assist')
     if isinstance(saved_assist, bool):
         sess.search_assist = saved_assist
+    saved_sys = _saved_setting(cfg['db_path'], 'system_prompt')
+    if isinstance(saved_sys, str) and saved_sys.strip():
+        sess.system_prompt = saved_sys.strip()
     print(commands.model_label(ckpt) + '  (' + lm.info() + ')')
     print(DIM + '도구: ' + ' · '.join(k for k, v in sess.tools.items() if v)
           + ' (모드 {} · 검색 {}) · /help'.format(sess.mode, retriever_name) + RST)

@@ -23,6 +23,16 @@ _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
 EXPR = re.compile(r'[\d\s.,+\-*/×÷^()]+')
 _OPERATOR = re.compile(r'[+\-*/×÷^]')
 _DATE = re.compile(r'^\d{4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}$')
+_PHONE = re.compile(r'^0\d{1,2}-\d{3,4}-\d{4}$')
+_YEAR_RANGE = re.compile(r'^(?:1[0-9]|20)\d{2}-(?:1[0-9]|20)\d{2}$')
+_HYPHEN_PAIR = re.compile(r'^\d+(?:\.\d+)?-\d+(?:\.\d+)?$')
+_RANGE_SUFFIX = re.compile(
+    r'^\s*(?:학년|반|층|호|명|개|원|살|세|분|초|시간|일|주|월|년|번|장|권|쪽|페이지|위|등|단계|시즌|화|회|(?:km|cm|mm|kg|mg|m|g)(?![a-zA-Z]))'
+)
+_KO_ARITH = re.compile(
+    r'(?<!\d)(-?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*(?:더하기|빼기|곱하기|나누기)\s*-?\d+(?:,\d{3})*(?:\.\d+)?)+)'
+)
+_KO_OPS = (('더하기', '+'), ('빼기', '-'), ('곱하기', '*'), ('나누기', '/'))
 MAX_EXPR_CHARS = 200
 MAX_AST_DEPTH = 16
 MAX_INT_BITS = 4096
@@ -92,12 +102,17 @@ def calc(expr):
 
 
 def find_expr(text):
-    """문장 안의 산술식. 연산자가 있고 숫자가 둘 이상인 것만."""
+    """문장 안의 산술식. 연산자가 있고 숫자가 둘 이상인 것만. 날짜·전화번호·연도/단위 범위는 제외한다."""
     best = None
     for m in EXPR.finditer(text):
-        s = m.group().strip(' \t\r\n.,')
-        if len(s) > MAX_EXPR_CHARS or _DATE.fullmatch(s):
+        raw = m.group()
+        s = raw.strip(' \t\r\n.,')
+        if len(s) > MAX_EXPR_CHARS or _DATE.fullmatch(s) or _PHONE.fullmatch(s) or _YEAR_RANGE.fullmatch(s):
             continue
+        if _HYPHEN_PAIR.fullmatch(s):
+            tail = text[m.start() + raw.find(s) + len(s):]
+            if _RANGE_SUFFIX.match(tail) and not re.search(r'계산|빼기|차이', text):
+                continue
         if not (_OPERATOR.search(s) and len(re.findall(r'\d+(?:\.\d+)?', s)) >= 2):
             continue
         normalized = s.replace('×', '*').replace('÷', '/').replace('^', '**').replace(',', '')
@@ -109,14 +124,28 @@ def find_expr(text):
             continue
         if best is None or len(s) > len(best):
             best = s
-    return best
+    if best is not None:
+        return best
+    m = _KO_ARITH.search(text)
+    if m:
+        s = m.group(1)
+        for word, sym in _KO_OPS:
+            s = s.replace(word, sym)
+        s = re.sub(r'\s+', '', s).replace(',', '')
+        if len(s) <= MAX_EXPR_CHARS:
+            try:
+                if _valid_expr(ast.parse(s, mode='eval')):
+                    return s
+            except SyntaxError:
+                pass
+    return None
 
 
 # ── clock ────────────────────────────────────────────────────────────
 _WD = '월화수목금토일'
 CLOCK_WORDS = re.compile(
-    r'(?:지금|현재)\s*(?:시간|시각|날짜|몇\s*시|며칠|몇\s*일|무슨\s*요일|요일)'
-    r'|오늘\s*(?:날짜|며칠|몇\s*일|무슨\s*요일|요일)'
+    r'(?:지금|현재)(?:은|는)?\s*(?:시간|시각|날짜|몇\s*시|며칠|몇\s*일|무슨\s*요일|요일)'
+    r'|오늘(?:은|이)?\s*(?:날짜|며칠|몇\s*일|무슨\s*요일|요일)'
     r'|(?:^|\s)몇\s*시(?:야|예요|에요|인가|지|\?|\s|$)'
 )
 

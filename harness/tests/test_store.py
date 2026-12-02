@@ -222,9 +222,33 @@ class FeedbackTests(unittest.TestCase):
         raw.executescript('DROP TABLE feedback; PRAGMA user_version=1;')
         raw.close()
         self.store = Store(self.path)
-        self.assertEqual(self.store.db.execute('PRAGMA user_version').fetchone()[0], 2)
+        self.assertEqual(self.store.db.execute('PRAGMA user_version').fetchone()[0], 3)
         self.assertEqual(self.bot()['text'], '뿌리에서 일어난다')
         self.assertEqual(self.store.set_feedback('r', 'ok')['verdict'], 'ok')
+
+    def test_v2_feedback_table_migrates_to_v3_with_memo_and_schedule(self):
+        self.store.set_feedback('r', 'route', 'calc', note='기존 판정')
+        self.store.close()
+        raw = sqlite3.connect(self.path)
+        raw.executescript("""
+            PRAGMA foreign_keys=OFF;
+            CREATE TABLE fb_old(
+              request_id TEXT PRIMARY KEY REFERENCES requests(id) ON DELETE CASCADE,
+              verdict TEXT NOT NULL CHECK(verdict IN ('ok','route','retrieval','read')),
+              expected_tool TEXT CHECK(expected_tool IS NULL OR expected_tool IN ('calc','clock','search','none')),
+              note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL
+            );
+            INSERT INTO fb_old SELECT * FROM feedback;
+            DROP TABLE feedback;
+            ALTER TABLE fb_old RENAME TO feedback;
+            PRAGMA user_version=2;
+        """)
+        raw.close()
+        self.store = Store(self.path)
+        self.assertEqual(self.store.db.execute('PRAGMA user_version').fetchone()[0], 3)
+        self.assertEqual(self.bot()['feedback']['expected_tool'], 'calc')
+        self.assertEqual(self.store.set_feedback('r', 'route', 'memo')['expected_tool'], 'memo')
+        self.assertEqual(self.store.set_feedback('r', 'route', 'schedule')['expected_tool'], 'schedule')
 
     def test_export_writes_one_jsonl_row_per_verdict_without_touching_live_requests(self):
         self.store.set_feedback('r', 'route', 'none', note='상식은 외운 답이 낫다')

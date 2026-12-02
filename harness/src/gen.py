@@ -107,8 +107,17 @@ class LM:
         self.ban = self.tok.unk_ids
         self.n_params = sum(p.numel() for p in self.model.parameters())
         self.name = _ckpt_name(ckpt)
+        self._kv_ids = []
+        self._kv_caches = None
+
+    @property
+    def supports_system(self):
+        v = self.special.get('system')
+        return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < self.cfg['vocab_size']
 
     def close(self):
+        self._kv_ids = []
+        self._kv_caches = None
         if getattr(self, 'dev', 'cpu') == 'mps' and hasattr(torch, 'mps'):
             try:
                 torch.mps.empty_cache()
@@ -126,20 +135,50 @@ class LM:
             self.name, self.n_params / 1e6, c['n_layer'], c['n_embd'], c['vocab_size'], self.block, self.dev)
 
     def _start(self):
-        return {'caches': self.model.empty_cache(), 'pos': 0}
+        return {'first': True, 'caches': None, 'pos': 0, 'ids': []}
 
     def _step(self, st, ids):
-        """토큰 ids를 이어 넣고 마지막 자리의 logits(1차원 float)를 돌려준다."""
+        """토큰 ids를 이어 넣고 마지막 자리의 logits(1차원 float)를 돌려준다.
+
+        앞 호출과 같은 앞부분은 KV 캐시를 재사용한다 (auto 모드 첫 토큰 판별 → 본문 생성,
+        도구 호출 → 결과 주입 → 답변 생성, 다중 턴 프리필 비용 절감).
+        """
+        if st.pop('first', False):
+            kv_ids = getattr(self, '_kv_ids', None) or []
+            kv_caches = getattr(self, '_kv_caches', None)
+            keep = 0
+            if kv_caches is not None and len(ids) > 1:
+                lim = min(len(kv_ids), len(ids) - 1)
+                while keep < lim and kv_ids[keep] == ids[keep]:
+                    keep += 1
+            if keep > 0:
+                st['caches'] = [(pk[:, :, :keep, :], pv[:, :, :keep, :]) for pk, pv in kv_caches]
+                st['pos'] = keep
+                st['ids'] = list(ids[:keep])
+                ids = ids[keep:]
+            else:
+                st['caches'] = self.model.empty_cache()
+                st['pos'] = 0
+                st['ids'] = []
         logits, st['caches'] = self.model(torch.tensor([ids], device=self.tdev), caches=st['caches'], pos=st['pos'])
         st['pos'] += len(ids)
+        st['ids'].extend(ids)
+        self._kv_ids = list(st['ids'])
+        self._kv_caches = st['caches']
         return logits[0, -1, :].float()
 
-    # ── 채팅 템플릿: <|user|> q <|assistant|> a <|endoftext|> ...
-    def encode_chat(self, turns):
+    # ── 채팅 템플릿: [<|system|> sys] <|user|> q <|assistant|> a <|endoftext|> ...
+    def encode_chat(self, turns, system=None):
         """turns: [(role, text), ...]. 마지막에 열린 <|assistant|>를 붙인다."""
         sp, ids = self.special, []
+        sys_txt = (system or '').strip()
+        if sys_txt and self.supports_system:
+            ids += [sp['system']] + self.tok.encode(sys_txt)
         for role, text in turns:
-            if role == 'user':
+            if role == 'system':
+                if text and str(text).strip() and self.supports_system:
+                    ids += [sp['system']] + self.tok.encode(str(text).strip())
+            elif role == 'user':
                 ids += [sp['user']] + self.tok.encode(text)
             elif role == 'assistant':
                 ids += [sp['assistant']] + self.tok.encode(text) + [sp['eot']]

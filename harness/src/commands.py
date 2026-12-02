@@ -20,6 +20,7 @@ COMMANDS = [
     ('k', '<n>', 'search 지문 개수'),
     ('compress', '<n>', '검색 문단 압축 문장 수 (0=원문 전체)'),
     ('assist', 'on|off', 'auto 모드 자동 검색 보조'),
+    ('system', '[지침|off]', 'system 프롬프트 설정 (<|system|> 지원 모델)'),
     ('hist', '<n>', '모델에 넣는 이전 턴 수 (run24는 0 권장)'),
     ('ctx', '', '마지막 턴의 문맥 사용량 · 실제 프롬프트'),
     ('temp', '<t>', '샘플링 온도'),
@@ -45,6 +46,7 @@ HELP = """/help              이 도움말
 /k <n>             search 지문 개수 (현재 {rag_k})
 /compress <n>      검색 문단 압축 문장 수, 0=원문 전체 (현재 {rag_compress})
 /assist on|off     auto 모드 자동 검색 보조 (현재 {search_assist})
+/system [지침|off] system 프롬프트 설정 (현재 {system_summary})
 /hist <n>          모델에 넣는 이전 턴 수 (현재 {keep_turns}; run24는 단일 턴 학습이라 0 권장)
 /ctx               마지막 턴의 문맥 사용량과 실제로 모델에 들어간 user 턴
 /temp <t> /n <n> /rep <r>   샘플링 (현재 temp {temp} · n {n} · rep {rep})
@@ -53,10 +55,14 @@ HELP = """/help              이 도움말
 
 
 def state(sess, lm, models_dir=None):
+    sys_prompt = getattr(sess, 'system_prompt', '') or ''
+    supports_sys = bool(getattr(lm, 'supports_system', False) or isinstance((getattr(lm, 'special', None) or {}).get('system'), int))
     return dict(ready=True, model=lm.info(), ckpt=lm.ckpt, mode=sess.mode, commands=COMMANDS,
                 models=models(models_dir),
                 tools=dict(sess.tools), rag_min=sess.rag_min, rag_k=sess.rag_k,
                 rag_compress=sess.rag_compress, search_assist=sess.search_assist,
+                system_prompt=sys_prompt, supports_system=supports_sys,
+                system_summary=(sys_prompt[:24] + '…' if len(sys_prompt) > 24 else (sys_prompt or '없음')),
                 keep_turns=sess.keep_turns, block=lm.block, **sess.gen)
 
 
@@ -235,7 +241,8 @@ def ctx(sess, lm, conversation_id=None):
         shown = L['prompt_display']
     else:
         prompt_turns = L.get('prompt_turns') or [('user', L['user_turn'])]
-        shown = '\n\n'.join('[{}]\n{}'.format('사용자' if role == 'user' else '어시스턴트', text)
+        role_names = {'system': '시스템', 'user': '사용자', 'assistant': '어시스턴트'}
+        shown = '\n\n'.join('[{}]\n{}'.format(role_names.get(role, role), text)
                              for role, text in prompt_turns)
     return head + '\n── 마지막 요청의 실제 입력 ──\n' + shown
 
@@ -305,6 +312,19 @@ def apply(line, sess, lm, conversation_id=None, models_dir=None):
                 raise ValueError('사용법: /assist on|off')
             sess.search_assist = args[0] == 'on'
         return lm, '자동 검색 보조 ' + ('on' if sess.search_assist else 'off')
+    if cmd == 'system':
+        if not argstr:
+            cur = getattr(sess, 'system_prompt', '') or ''
+            return lm, ('system: ' + cur) if cur else 'system 지침 없음'
+        if argstr.lower() in ('off', 'none', 'clear'):
+            sess.system_prompt = ''
+            return lm, 'system 지침 비움'
+        if len(argstr) > 2000:
+            raise ValueError('system 지침은 2,000자 이하여야 한다')
+        sess.system_prompt = argstr
+        note = '' if isinstance((getattr(lm, 'special', None) or {}).get('system'), int) \
+            else ' (주의: 현재 모델은 <|system|> 미지원)'
+        return lm, 'system 지침 설정됨' + note
     if cmd == 'hist' and args:
         if len(args) != 1: raise ValueError('사용법: /hist <n>')
         sess.keep_turns = _integer(args[0], '이력 턴 수', 0, 100); return lm, '이력 {}턴'.format(sess.keep_turns)

@@ -380,6 +380,12 @@ async function main() {
   assert(elements.get('#modelList').children[1].innerHTML.includes('400M · SFT v2 (run32 · last)'), 'human-readable last.pt label is shown');
   run('applyState(' + JSON.stringify(readyState) + ')');
 
+  // 마크다운 렌더링은 HTML을 이스케이프해 XSS를 막고 굵게·코드·목록을 변환한다.
+  const md = run("renderMarkdown('**핵심** `code` <script>x</script>\\n- 하나\\n- 둘')");
+  assert(!md.includes('<script>'), 'markdown renderer escapes raw HTML tags');
+  assert(md.includes('<strong>핵심</strong>') && md.includes('<code class="md-inline">code</code>'));
+  assert(md.includes('<ul><li>하나</li><li>둘</li></ul>'));
+
   run('var judgedItem=' + JSON.stringify({type: 'bot', text: '뿌리에서', status: 'completed', complete: true,
     request_id: 'judge-me', tools: [{name: 'search', arg: '광합성', result: [{title: '광합성', text: '엽록체', score: 30}]}],
     meta: {mode: 'forced', decision: {label: 'search', backend: 'rules', abstained: false, fallback: true}}, feedback: null}));

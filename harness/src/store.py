@@ -40,15 +40,15 @@ CREATE TABLE IF NOT EXISTS settings(
 CREATE TABLE IF NOT EXISTS feedback(
   request_id TEXT PRIMARY KEY REFERENCES requests(id) ON DELETE CASCADE,
   verdict TEXT NOT NULL CHECK(verdict IN ('ok','route','retrieval','read')),
-  expected_tool TEXT CHECK(expected_tool IS NULL OR expected_tool IN ('calc','clock','search','none')),
+  expected_tool TEXT CHECK(expected_tool IS NULL OR expected_tool IN ('calc','clock','search','memo','schedule','none')),
   note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL
 );
-PRAGMA user_version=2;
+PRAGMA user_version=3;
 """
 
 # 답변 판정. 어느 단계에서 틀렸는지를 가른다 — 라우팅(도구 선택) · 검색(지문) · 읽기(지문은 맞는데 답이 틀림).
 VERDICTS = ('ok', 'route', 'retrieval', 'read')
-EXPECTED_TOOLS = ('calc', 'clock', 'search', 'none')
+EXPECTED_TOOLS = ('calc', 'clock', 'search', 'memo', 'schedule', 'none')
 
 
 def feedback_rows(db):
@@ -89,7 +89,24 @@ class Store:
         self.db.row_factory = sqlite3.Row
         with self.lock:
             self.db.execute('PRAGMA journal_mode=WAL')
+            prev_ver = self.db.execute('PRAGMA user_version').fetchone()[0]
+            has_fb = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feedback'").fetchone()
             self.db.executescript(SCHEMA)
+            if prev_ver < 3 and has_fb:
+                self.db.executescript("""
+                    PRAGMA foreign_keys=OFF;
+                    CREATE TABLE feedback_v3(
+                      request_id TEXT PRIMARY KEY REFERENCES requests(id) ON DELETE CASCADE,
+                      verdict TEXT NOT NULL CHECK(verdict IN ('ok','route','retrieval','read')),
+                      expected_tool TEXT CHECK(expected_tool IS NULL OR expected_tool IN ('calc','clock','search','memo','schedule','none')),
+                      note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL
+                    );
+                    INSERT INTO feedback_v3 SELECT request_id,verdict,expected_tool,note,created_at,updated_at FROM feedback;
+                    DROP TABLE feedback;
+                    ALTER TABLE feedback_v3 RENAME TO feedback;
+                    PRAGMA foreign_keys=ON;
+                    PRAGMA user_version=3;
+                """)
             now = time.time()
             self.db.execute("UPDATE requests SET status='interrupted', error=COALESCE(error,'앱이 종료됨'), finished_at=? WHERE status IN ('queued','running','cancelling')", (now,))
             self.db.execute("UPDATE messages SET status='interrupted', updated_at=? WHERE role='assistant' AND status IN ('pending','running')", (now,))

@@ -21,7 +21,7 @@ from store import Store
 
 APP = os.path.join(_paths.BUNDLE, 'app', 'index.html')
 DEFAULTS = dict(rag_min=20.0, rag_k=2, rag_compress=3, search_assist=True, retriever='hybrid',
-                keep_turns=0, temp=0.7, n=300, rep=1.2,
+                system_prompt='', keep_turns=0, temp=0.7, n=300, rep=1.2,
                 tools={'calc': True, 'clock': True, 'search': True, 'memo': True, 'schedule': True}, default_ckpt=None)
 S = dict(lm=None, sess=None, store=None, cfg=None, status='시작 중', load_error=None, loading=False,
          device='cpu', generation_lock=threading.Lock(), state_lock=threading.RLock(),
@@ -51,6 +51,7 @@ def _apply_settings(sess):
     sess.rag_k = int(settings.get('rag_k', DEFAULTS['rag_k']))
     sess.rag_compress = int(settings.get('rag_compress', DEFAULTS['rag_compress']))
     sess.search_assist = bool(settings.get('search_assist', DEFAULTS['search_assist']))
+    sess.system_prompt = str(settings.get('system_prompt', DEFAULTS['system_prompt']) or '')
     sess.keep_turns = int(settings.get('keep_turns', 0))
     wanted_n = int(settings.get('n', 300))
     actual_n = min(wanted_n, sess.lm.block - 2)
@@ -68,6 +69,7 @@ def _apply_settings(sess):
 def _persist_session(sess):
     S['store'].set_settings(dict(rag_min=sess.rag_min, rag_k=sess.rag_k,
                                   rag_compress=sess.rag_compress, search_assist=sess.search_assist,
+                                  system_prompt=sess.system_prompt,
                                   keep_turns=sess.keep_turns, temp=sess.gen['temp'],
                                   n=sess.gen['n'], rep=sess.gen['rep'], tools=dict(sess.tools)))
 
@@ -92,11 +94,13 @@ def state():
                       hybrid_available=bool(S.get('hybrid_available')))
         if lm is None:
             return dict(common, model=None, ckpt=None, block=None,
-                        tools=settings.get('tools') or DEFAULTS['tools'],
+                        tools=dict(DEFAULTS['tools'], **(settings.get('tools') or {})),
                         rag_min=settings.get('rag_min', DEFAULTS['rag_min']),
                         rag_k=settings.get('rag_k', DEFAULTS['rag_k']),
                         rag_compress=settings.get('rag_compress', DEFAULTS['rag_compress']),
                         search_assist=settings.get('search_assist', DEFAULTS['search_assist']),
+                        system_prompt=settings.get('system_prompt', DEFAULTS['system_prompt']),
+                        supports_system=False,
                         keep_turns=settings.get('keep_turns', 0), temp=settings.get('temp', 0.7),
                         n=settings.get('n', 300), rep=settings.get('rep', 1.2), top_k=50)
         return dict(commands.state(sess, lm, models_dir), **common)
@@ -284,6 +288,9 @@ class H(BaseHTTPRequestHandler):
         if parsed.path == '/api/conversation':
             cid = (parse_qs(parsed.query).get('id') or [''])[0]; conv = S['store'].conversation(cid)
             self._json({'conversation': conv}, 200 if conv else 404); return
+        if parsed.path == '/api/organizer':
+            org = _get_organizer()
+            self._json({'memos': org.list_memos(), 'events': org.list_events(include_done=True)}); return
         self._json({'error': 'not found'}, 404)
 
     def do_POST(self):
@@ -323,6 +330,23 @@ class H(BaseHTTPRequestHandler):
                 saved = S['store'].set_feedback(body.get('request_id'), body.get('verdict'),
                                                 body.get('expected_tool'), body.get('note') or '')
                 self._json({'request_id': str(body.get('request_id')), 'feedback': saved}); return
+            if path == '/api/organizer/memo/delete':
+                org = _get_organizer()
+                mid = commands._integer(body.get('id'), '메모 ID', 1, 10**9)
+                if not org.delete_memo(mid): raise KeyError('메모가 없다')
+                self._json({'ok': True, 'memos': org.list_memos()}); return
+            if path == '/api/organizer/event/delete':
+                org = _get_organizer()
+                eid = commands._integer(body.get('id'), '일정 ID', 1, 10**9)
+                if not org.delete_event(eid): raise KeyError('일정이 없다')
+                self._json({'ok': True, 'events': org.list_events(include_done=True)}); return
+            if path == '/api/organizer/event/done':
+                org = _get_organizer()
+                eid = commands._integer(body.get('id'), '일정 ID', 1, 10**9)
+                done = body.get('done', True)
+                if not isinstance(done, bool): raise ValueError('done은 bool이어야 한다')
+                if not org.set_event_done(eid, done): raise KeyError('일정이 없다')
+                self._json({'ok': True, 'events': org.list_events(include_done=True)}); return
             if path == '/api/cmd': self._command(body); return
             if path == '/api/chat': self._chat(body); return
             self._json({'error': 'not found'}, 404)
@@ -334,7 +358,7 @@ class H(BaseHTTPRequestHandler):
 
     def _settings(self, values):
         if not isinstance(values, dict): raise ValueError('settings 객체가 필요하다')
-        allowed = {'rag_min', 'rag_k', 'rag_compress', 'search_assist', 'retriever',
+        allowed = {'rag_min', 'rag_k', 'rag_compress', 'search_assist', 'retriever', 'system_prompt',
                    'keep_turns', 'temp', 'n', 'rep', 'tools'}
         out = {}
         if set(values) - allowed: raise ValueError('알 수 없는 설정이 있다')
@@ -348,6 +372,10 @@ class H(BaseHTTPRequestHandler):
         if 'retriever' in values:
             if values['retriever'] not in ('hybrid', 'bm25'): raise ValueError('검색 방식은 hybrid 또는 bm25여야 한다')
             out['retriever'] = values['retriever']
+        if 'system_prompt' in values:
+            if not isinstance(values['system_prompt'], str): raise ValueError('system_prompt는 문자열이어야 한다')
+            if len(values['system_prompt']) > 2000: raise ValueError('system 지침은 2,000자 이하여야 한다')
+            out['system_prompt'] = values['system_prompt'].strip()
         if 'keep_turns' in values: out['keep_turns'] = commands._integer(values['keep_turns'], '이력 턴 수', 0, 100)
         if 'temp' in values: out['temp'] = commands._finite(values['temp'], 'temperature', .05, 5)
         if 'n' in values: out['n'] = commands._integer(values['n'], '생성 토큰', 1, (lm.block - 2) if lm else 100000)

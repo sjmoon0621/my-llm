@@ -178,3 +178,33 @@ class Organizer:
             return '일정 없음'
         self._run('UPDATE events SET done=1 WHERE id=?', (int(m[1]),))
         return _clip('완료 #{} {}'.format(m[1], rows[0][0]))
+
+    # ── UI 전용 조회·완료 토글·삭제 (모델 도구에서는 호출 불가, notes/38) ──
+    def list_memos(self, limit=100):
+        rows = self._run('SELECT id,text,created_at FROM memos ORDER BY id DESC LIMIT ?', (int(limit),))[1]
+        return [dict(id=i, text=t, created_at=ts,
+                     date=datetime.datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M')) for i, t, ts in rows]
+
+    def delete_memo(self, memo_id):
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            cur = db.execute('DELETE FROM memos WHERE id=?', (int(memo_id),))
+            return cur.rowcount > 0
+
+    def list_events(self, include_done=True, limit=100):
+        sql = 'SELECT id,when_ts,text,done,created_at FROM events '
+        if not include_done:
+            sql += 'WHERE done=0 '
+        sql += 'ORDER BY done ASC, when_ts ASC LIMIT ?'
+        rows = self._run(sql, (int(limit),))[1]
+        return [dict(id=i, when_ts=wt, when=fmt_dt(datetime.datetime.fromtimestamp(wt)),
+                     text=t, done=bool(done), created_at=ct) for i, wt, t, done, ct in rows]
+
+    def set_event_done(self, event_id, done=True):
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            cur = db.execute('UPDATE events SET done=? WHERE id=?', (1 if done else 0, int(event_id)))
+            return cur.rowcount > 0
+
+    def delete_event(self, event_id):
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            cur = db.execute('DELETE FROM events WHERE id=?', (int(event_id),))
+            return cur.rowcount > 0
