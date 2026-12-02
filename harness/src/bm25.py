@@ -22,6 +22,19 @@ import numpy as np
 K1, B = 1.5, 0.75
 _PUNCT = re.compile(r'^[\W_]+$')
 _WORD = re.compile(r'[가-힣]+|[a-zA-Z]+|\d+')
+_QUERY_STOP = frozenset({
+    '얼마나', '얼마', '무엇', '무엇이야', '무엇인가', '무엇인가요', '뭐', '뭐야', '뭐예요', '뭐에요', '뭐지',
+    '뭔가', '뭔지', '누구', '누구야', '누구예요', '누구에요', '누구지', '누구인가', '누구인가요', '누군지', '누군가',
+    '언제', '언제야', '언제지', '어디', '어디야', '어디서', '어디에', '어떻게', '어때', '어떠한', '어떤',
+    '왜', '몇', '어느', '무슨', '알려줘', '알려주세요', '알려주', '설명해줘', '설명해', '설명해주세요', '가르쳐줘',
+    '돼', '되나', '되니', '될까', '있어', '있나', '있니', '인가', '인가요', '인지', '일까', '이야', '이에요',
+    '예요', '에요', '정도', '대해', '대해서', '관해', '관해서', '좀', '혹시', '진짜', '정말',
+})
+_JOSA = re.compile(
+    r'(?:에서부터|으로부터|로부터|에서는|에서의|에서도|까지는|까지의|까지도|에게서|'
+    r'에서|까지|부터|으로|로써|로서|처럼|만큼|보다|한테|에게|에는|에도|과는|와는|이란|라는|'
+    r'은|는|이|가|을|를|의|와|과|에|로|도|만)$'
+)
 
 
 def terms_bpe(tok, text):
@@ -52,6 +65,28 @@ def terms_bigram(text):
     return out
 
 
+def query_terms(text):
+    """검색 질의용 2-gram. 색인의 terms_bigram 형식은 유지하되, 질의의 조사·구어 질문어를 빼서
+    희귀 조사 2-gram('산까'·'울과'·'돼')이 핵심 명사를 덮어쓰는 현상을 줄인다."""
+    out = []
+    for w in _WORD.findall(text):
+        if w in _QUERY_STOP:
+            continue
+        if '가' <= w[0] <= '힣' and len(w) >= 3:
+            stem = _JOSA.sub('', w)
+            if len(stem) >= 2:
+                w = stem
+        if w in _QUERY_STOP:
+            continue
+        if w[0] < '가' or w[0] > '힣':
+            out.append(w.lower())
+        elif len(w) == 1:
+            out.append(w)
+        else:
+            out.extend(w[i:i + 2] for i in range(len(w) - 1))
+    return out
+
+
 def terms_of(tok, text, mode='bigram'):
     return terms_bigram(text) if mode == 'bigram' else terms_bpe(tok, text)
 
@@ -72,6 +107,8 @@ class BM25:
     # ── 검색
     def search(self, terms, k=10):
         """terms: terms_of() 결과. (문단 id, 점수) 상위 k."""
+        if not terms or self.N == 0 or k <= 0:
+            return []
         score = np.zeros(self.N, dtype=np.float32)
         for t in set(terms):
             ti = self.stoi.get(t)

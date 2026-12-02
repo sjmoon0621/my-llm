@@ -108,7 +108,59 @@ class ServerCommandTests(unittest.TestCase):
         self.assertEqual(rejected['code'], 400)
         self.assertIn('정답 도구', rejected['obj']['error'])
         self.assertEqual(self.post('/api/feedback', {'request_id': 'nope', 'verdict': 'ok'})['code'], 400)
+        self.assertEqual(self.post('/api/feedback', {'request_id': 'nope', 'verdict': 'ok'})['obj']['error'], '요청이 없다')
         self.assertEqual(self.post('/api/feedback', {'request_id': 'r', 'verdict': None})['obj']['feedback'], None)
+
+    def test_models_load_rejects_missing_ckpt(self):
+        resp = self.post('/api/models/load', {})
+        self.assertEqual(resp['code'], 400)
+        self.assertIn('모델 경로', resp['obj']['error'])
+
+    def test_load_worker_reuses_search_and_closes_previous_lm(self):
+        from unittest import mock
+
+        closed = []
+        old_lm = type('OldLM', (), {'close': lambda self: closed.append('old'), 'block': 128, 'tool_mode': 'auto'})()
+        new_lm = type('NewLM', (), {'close': lambda self: closed.append('new'), 'block': 128, 'tool_mode': 'auto',
+                                    'ckpt': '/tmp/m2.pt', 'info': lambda self: 'new'})()
+        server.S['lm'] = old_lm
+        server.S['cfg']['db_path'] = os.path.join(self.tmp.name, 'state.sqlite3')
+        server.S['search'] = None
+        server.S['bm25_search'] = None
+        server.S['hybrid_search'] = None
+        server.S['search_dir'] = None
+        server.S['retriever_active'] = None
+        server.S['hybrid_available'] = False
+        server.S['router'] = None
+        server.S['router_ready'] = False
+        server.S['organizer'] = None
+        server.S['organizer_path'] = None
+
+        search_inits = []
+        fake_search = object()
+
+        def make_search(index_dir):
+            search_inits.append(index_dir)
+            return fake_search
+
+        with mock.patch.object(server, 'LM', return_value=new_lm), \
+                mock.patch('tools.Search', side_effect=make_search):
+            server._load_worker('/tmp/m2.pt', False)
+            self.assertEqual(closed, ['old'])
+            self.assertIs(server.S['lm'], new_lm)
+            self.assertEqual(len(search_inits), 1)
+            server._load_worker('/tmp/m2.pt', False)
+            self.assertEqual(len(search_inits), 1, '같은 index_dir면 Search를 재사용한다')
+
+    def test_search_settings_validate_and_persist(self):
+        res = self.post('/api/settings', {'settings': {'rag_k': 2, 'rag_compress': 3,
+                                                       'search_assist': False, 'retriever': 'bm25'}})
+        self.assertEqual(res['code'], 200)
+        st = res['obj']['state']
+        self.assertEqual((st['rag_k'], st['rag_compress'], st['search_assist'], st['retriever']),
+                         (2, 3, False, 'bm25'))
+        bad = self.post('/api/settings', {'settings': {'retriever': 'unknown'}})
+        self.assertEqual(bad['code'], 400)
 
     def test_resume_rejects_ambiguous_title(self):
         self.store.create_conversation('one', '같은 제목')

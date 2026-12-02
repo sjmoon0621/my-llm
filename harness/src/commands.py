@@ -6,6 +6,7 @@
 import glob
 import math
 import os
+import re
 
 import _paths                                    # noqa: F401
 from gen import LM
@@ -17,6 +18,8 @@ COMMANDS = [
     ('tools', '[calc|clock|search|memo|schedule on|off]', '도구 허용 설정 (호출은 자동 — 명령으로 부르지 않는다)'),
     ('rag', '<문턱>', 'search가 지문을 붙이는 BM25 최소 점수'),
     ('k', '<n>', 'search 지문 개수'),
+    ('compress', '<n>', '검색 문단 압축 문장 수 (0=원문 전체)'),
+    ('assist', 'on|off', 'auto 모드 자동 검색 보조'),
     ('hist', '<n>', '모델에 넣는 이전 턴 수 (run24는 0 권장)'),
     ('ctx', '', '마지막 턴의 문맥 사용량 · 실제 프롬프트'),
     ('temp', '<t>', '샘플링 온도'),
@@ -40,6 +43,8 @@ HELP = """/help              이 도움말
 /tools             도구 허용 설정 · /tools calc off (호출 자체는 자동)
 /rag <문턱>        search가 지문을 붙이는 BM25 최소 점수 (현재 {rag_min})
 /k <n>             search 지문 개수 (현재 {rag_k})
+/compress <n>      검색 문단 압축 문장 수, 0=원문 전체 (현재 {rag_compress})
+/assist on|off     auto 모드 자동 검색 보조 (현재 {search_assist})
 /hist <n>          모델에 넣는 이전 턴 수 (현재 {keep_turns}; run24는 단일 턴 학습이라 0 권장)
 /ctx               마지막 턴의 문맥 사용량과 실제로 모델에 들어간 user 턴
 /temp <t> /n <n> /rep <r>   샘플링 (현재 temp {temp} · n {n} · rep {rep})
@@ -51,6 +56,7 @@ def state(sess, lm, models_dir=None):
     return dict(ready=True, model=lm.info(), ckpt=lm.ckpt, mode=sess.mode, commands=COMMANDS,
                 models=models(models_dir),
                 tools=dict(sess.tools), rag_min=sess.rag_min, rag_k=sess.rag_k,
+                rag_compress=sess.rag_compress, search_assist=sess.search_assist,
                 keep_turns=sess.keep_turns, block=lm.block, **sess.gen)
 
 
@@ -59,14 +65,153 @@ def _ggufs(pattern):
     return [p for p in glob.glob(pattern) if os.path.exists(os.path.splitext(p)[0] + '.meta.json')]
 
 
+def _model_sort_key(path):
+    """폴더(런) 순 → 같은 폴더에서는 snap(숫자순)→best→last→final 뒤에 .gguf(기본 선택 우선)."""
+    parent = os.path.basename(os.path.dirname(path))
+    base = os.path.basename(path)
+    low = base.lower()
+    if low.endswith('.gguf'):
+        rank = (4, 0, low)
+    elif low == 'final.pt':
+        rank = (3, 0, low)
+    elif low == 'last.pt':
+        rank = (2, 0, low)
+    elif low == 'best.pt':
+        rank = (1, 0, low)
+    else:
+        m = _STEP_SNAP.match(os.path.splitext(base)[0])
+        rank = (0, int(m.group(1)), low) if m else (0, 0, low)
+    return (parent, rank)
+
+
 def models(models_dir=None):
-    """models_dir 안의 체크포인트. 개발 runs에서만 기존 SFT 폴더 필터를 유지한다."""
+    """models_dir 안의 체크포인트(.pt · .gguf). 개발 runs에서만 기존 SFT 폴더 필터를 유지한다."""
     d = models_dir or _paths.config()['models_dir']
-    nested = sorted(glob.glob(os.path.join(d, '*/best.pt')) + _ggufs(os.path.join(d, '*/*.gguf')))
+    nested = sorted(glob.glob(os.path.join(d, '*/*.pt')) + _ggufs(os.path.join(d, '*/*.gguf')),
+                    key=_model_sort_key)
     dev_runs = not _paths.FROZEN and os.path.realpath(d) == os.path.realpath(os.path.join(_paths.ROOT, 'runs'))
     out = [p for p in nested if not dev_runs or 'sft' in os.path.basename(os.path.dirname(p)).lower()]
-    out += sorted(glob.glob(os.path.join(d, '*.pt')) + _ggufs(os.path.join(d, '*.gguf')))
+    out += sorted(glob.glob(os.path.join(d, '*.pt')) + _ggufs(os.path.join(d, '*.gguf')),
+                  key=lambda p: (1 if p.endswith('.gguf') else 0, os.path.basename(p)))
     return out
+
+
+_RUN_DIR = re.compile(r'^(\d+)_(?:(\d{6})_)?(.+)$')
+_SIZE_TOK = re.compile(r'(?:^|[_-])(\d+(?:\.\d+)?[mMbB])(?=$|[_-])')
+_STEP_SNAP = re.compile(r'^snap_(\d+)$', re.IGNORECASE)
+_ALPHA_TOK = re.compile(r'^alpha(\d{3})$', re.IGNORECASE)
+_GGUF_STEP = re.compile(r'(?:^|[_-])s(\d+)(?=$|[_-])', re.IGNORECASE)
+_GGUF_QUANT = re.compile(r'(?:^|[_-])(q\d(?:_[0kK](?:_[mslMSL])?)?|f16|bf16|f32)(?=$|[_-])', re.IGNORECASE)
+
+
+def _fmt_step(n):
+    n = int(n)
+    if n >= 1000 and n % 1000 == 0:
+        return '{}k'.format(n // 1000)
+    if n >= 1000 and n % 100 == 0:
+        return '{:.1f}k'.format(n / 1000)
+    return str(n)
+
+
+def _variant_label(base):
+    low = base.lower()
+    stem, ext = os.path.splitext(base)
+    if low == 'best.pt':
+        return 'best'
+    if low == 'last.pt':
+        return 'last'
+    if low == 'final.pt':
+        return 'final'
+    m = _STEP_SNAP.match(stem)
+    if m:
+        return _fmt_step(m.group(1))
+    m = _ALPHA_TOK.match(stem)
+    if m:
+        return 'α=0.' + m.group(1)[1:]
+    if stem == 'v4_loop_boundary_protected':
+        return '반복루프 억제'
+    if stem == 'v4_numbers_terminal_protected':
+        return '숫자만 지시'
+    if ext.lower() == '.gguf':
+        parts = []
+        ms = _GGUF_STEP.search(stem)
+        if ms:
+            parts.append(_fmt_step(ms.group(1)))
+        mq = _GGUF_QUANT.search(stem)
+        if mq:
+            q = mq.group(1).upper()
+            parts.append('Q8' if q == 'Q8_0' else q)
+        return ' '.join(parts) if parts else stem
+    return stem
+
+
+def _clean_run_desc(raw):
+    text = _SIZE_TOK.sub('', raw)
+    text = re.sub(r'(?:^|[_-])\d+ep(?=$|[_-])', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'[_-]+', ' ', text).strip()
+    replacements = [
+        (r'\bsft\s+tool\s+auto\b', '도구 auto'),
+        (r'\bsft\s+tool\s+forced\b', '도구 forced'),
+        (r'\bsft\s+rag\b', 'RAG'),
+        (r'\bastra\s+edit\s+v4\b', 'v4 가중치 편집'),
+        (r'\bastra\s+interp\b', '가중치 보간'),
+        (r'\bsft\b', 'SFT'),
+        (r'\brag\b', 'RAG'),
+    ]
+    for pat, rep in replacements:
+        text = re.sub(pat, rep, text, flags=re.IGNORECASE)
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def model_label(path):
+    """체크포인트 경로를 사람이 읽기 쉬운 이름으로 정리한다."""
+    parts = os.path.normpath(str(path)).split(os.sep)
+    if len(parts) < 2:
+        return os.path.basename(str(path))
+    parent, base = parts[-2], parts[-1]
+    m = _RUN_DIR.match(parent)
+    if m:
+        run_no, _, rest = m.groups()
+        sm = _SIZE_TOK.search(rest)
+        size = sm.group(1).upper() if sm else ''
+        desc = _clean_run_desc(rest)
+        variant = _variant_label(base)
+        head = ' · '.join(x for x in (size, desc) if x)
+        detail = 'run{} · {}'.format(int(run_no), variant)
+        return '{} ({})'.format(head, detail) if head else detail
+    return parent if base == 'best.pt' else '{}/{}'.format(parent, base)
+
+
+def resolve_model(spec, models_dir=None):
+    """경로 · 번호(1부터) · 이름 일부로 체크포인트 절대경로를 찾는다."""
+    raw = str(spec or '').strip()
+    if not raw:
+        raise ValueError('모델 경로가 필요하다')
+    expanded = os.path.expanduser(raw)
+    candidates = [expanded] if os.path.isabs(expanded) else [
+        os.path.join(_paths.ROOT, expanded),
+        os.path.join(models_dir or _paths.config()['models_dir'], expanded),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return os.path.abspath(path)
+    available = models(models_dir)
+    if raw.isdigit():
+        idx = int(raw) - 1
+        if 0 <= idx < len(available):
+            return os.path.abspath(available[idx])
+        raise ValueError('모델 번호가 범위를 벗어났다 (1~{})'.format(len(available)))
+    needle = raw.lower()
+    matched = [p for p in available
+               if needle in model_label(p).lower()
+               or needle in os.path.basename(os.path.dirname(p)).lower()
+               or needle in os.path.basename(p).lower()]
+    if len(matched) == 1:
+        return os.path.abspath(matched[0])
+    if len(matched) > 1:
+        preview = '\n'.join('  {}. {}'.format(available.index(p) + 1, model_label(p)) for p in matched[:10])
+        raise ValueError('여러 모델이 일치한다. 번호나 더 긴 이름을 입력해 주세요:\n' + preview)
+    raise ValueError('모델 파일이 없다: ' + raw)
 
 
 def ctx(sess, lm, conversation_id=None):
@@ -115,7 +260,7 @@ def _integer(value, name, low, high):
     return number
 
 
-def apply(line, sess, lm, conversation_id=None):
+def apply(line, sess, lm, conversation_id=None, models_dir=None):
     """(lm, 메시지). lm은 /model로 바뀔 수 있다. /quit은 EOFError."""
     if not isinstance(line, str) or not line.startswith('/'):
         raise ValueError('명령은 /로 시작해야 한다')
@@ -136,6 +281,11 @@ def apply(line, sess, lm, conversation_id=None):
         if args:
             if len(args) != 2 or args[0] not in sess.tools or args[1] not in ('on', 'off'):
                 raise ValueError('사용법: /tools calc|clock|search|memo|schedule on|off')
+            if args[1] == 'on':
+                if args[0] == 'search' and sess.search is None:
+                    raise ValueError('검색 색인이 없어 search를 켤 수 없다')
+                if args[0] in ('memo', 'schedule') and sess.organizer is None:
+                    raise ValueError('저장소가 없어 {}를 켤 수 없다'.format(args[0]))
             sess.tools[args[0]] = args[1] == 'on'
         return lm, ' · '.join('{} {}'.format(k, 'on' if v else 'off') for k, v in sess.tools.items()) \
             + '  (모드 {})'.format(sess.mode)
@@ -145,6 +295,16 @@ def apply(line, sess, lm, conversation_id=None):
     if cmd == 'k' and args:
         if len(args) != 1: raise ValueError('사용법: /k <n>')
         sess.rag_k = _integer(args[0], '지문 개수', 1, 5); return lm, '지문 {}개'.format(sess.rag_k)
+    if cmd == 'compress' and args:
+        if len(args) != 1: raise ValueError('사용법: /compress <0~6>')
+        sess.rag_compress = _integer(args[0], '문장 압축', 0, 6)
+        return lm, ('문장 압축 끔' if sess.rag_compress == 0 else '문단당 상위 {}문장 압축'.format(sess.rag_compress))
+    if cmd == 'assist':
+        if args:
+            if len(args) != 1 or args[0] not in ('on', 'off'):
+                raise ValueError('사용법: /assist on|off')
+            sess.search_assist = args[0] == 'on'
+        return lm, '자동 검색 보조 ' + ('on' if sess.search_assist else 'off')
     if cmd == 'hist' and args:
         if len(args) != 1: raise ValueError('사용법: /hist <n>')
         sess.keep_turns = _integer(args[0], '이력 턴 수', 0, 100); return lm, '이력 {}턴'.format(sess.keep_turns)
@@ -157,22 +317,26 @@ def apply(line, sess, lm, conversation_id=None):
         else:
             g[cmd] = _finite(args[0], '반복 페널티', 1.0, 5.0)
         return lm, str(g)
-    if cmd in ('rag', 'k', 'hist', 'temp', 'n', 'rep'):
+    if cmd in ('rag', 'k', 'compress', 'hist', 'temp', 'n', 'rep'):
         raise ValueError('/{} 값이 필요하다'.format(cmd))
     if cmd == 'ctx':
         return lm, ctx(sess, lm, conversation_id)
     if cmd == 'models':
-        return lm, '\n'.join(models())
+        found = models(models_dir)
+        cur = os.path.abspath(getattr(lm, 'ckpt', '') or '')
+        return lm, '\n'.join('{:>2}. {}{}'.format(i + 1, model_label(p),
+                                                  '  (사용 중)' if os.path.abspath(p) == cur else '')
+                             for i, p in enumerate(found)) or '검색된 모델이 없다'
     if cmd == 'model' and argstr:
-        p = os.path.expanduser(argstr)
-        p = p if os.path.isabs(p) else os.path.join(_paths.ROOT, p)
-        if not os.path.exists(p):
-            return lm, '없음: {}'.format(p)
+        p = resolve_model(argstr, models_dir)
+        old_lm = lm
         lm = LM(p, lm.dev); sess.lm = lm
         sess.mode = getattr(lm, 'tool_mode', None) or 'legacy'
         sess.gen['n'] = min(sess.gen['n'], lm.block - 2)
         sess._last.clear()
-        return lm, lm.info()
+        if old_lm is not None and old_lm is not lm and hasattr(old_lm, 'close'):
+            old_lm.close()
+        return lm, model_label(p) + ' · ' + lm.info()
     if cmd == 'model':
         raise ValueError('/model 경로가 필요하다')
     if cmd in ('quit', 'exit', 'q'):

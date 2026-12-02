@@ -30,13 +30,36 @@ import numpy as np
 import torch
 
 import _paths                                    # noqa: F401
+from bm25 import query_terms
 from index import top_passages
-from tools import terms_of
+from tools import homonym_penalty, is_overview_query
 
 RRF_K = 60
 DEPTH = 100
+DENSE_MIN = 0.67
+DENSE_BM25_FLOOR = 0.62
+DOT_CHUNK = 65536
 EMB_CKPT = 'runs/embed_75M_stubC/last.pt'
 EMB_VECS = 'data/wikisum/c75'
+
+
+def _resolve_asset(path):
+    return path if os.path.isabs(path) else os.path.join(_paths.ROOT, path)
+
+
+def hybrid_available(search, ckpt=EMB_CKPT, vecs=EMB_VECS):
+    """현재 색인과 짝이 맞는 임베딩 체크포인트·문서 벡터가 로컬에 있는지 확인한다."""
+    if search is None:
+        return False
+    ckpt_path = _resolve_asset(ckpt)
+    vecs_path = os.path.join(_resolve_asset(vecs), 'vecs.npy')
+    if not (os.path.isfile(ckpt_path) and os.path.isfile(vecs_path)):
+        return False
+    try:
+        v = np.load(vecs_path, mmap_mode='r')
+        return v.ndim == 2 and len(v) == len(search.ps.titles)
+    except Exception:
+        return False
 
 
 def bigrams(s):
@@ -48,10 +71,12 @@ class Encoder:
     """75M 임베딩 질문·문단 인코더 (train_embed.load_base + eval_embed75.encode_ours와 같은 규칙)."""
     def __init__(self, ckpt=EMB_CKPT, device='cpu'):
         import sys
-        sys.path.insert(0, os.path.join(_paths.ROOT, 'src'))
+        src_dir = os.path.join(_paths.ROOT, 'src')
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
         from train_embed import load_base, batch_ids, embed
         self._batch_ids, self._embed = batch_ids, embed
-        ck, self.tok, self.model = load_base(os.path.join(_paths.ROOT, ckpt), device)
+        ck, self.tok, self.model = load_base(_resolve_asset(ckpt), device)
         self.model.eval()
         self.dev = device
         e = ck.get('embed') or {}
@@ -66,14 +91,21 @@ class Encoder:
 
 
 class Hybrid:
-    def __init__(self, search, encoder=None, vecs=EMB_VECS, depth=DEPTH):
-        self.search, self.depth = search, depth
+    def __init__(self, search, encoder=None, vecs=EMB_VECS, depth=DEPTH, dense_min=DENSE_MIN):
+        self.search, self.depth, self.dense_min = search, depth, dense_min
         self.bm, self.ps = search.bm, search.ps
         self.enc = encoder or Encoder()
-        v = np.load(os.path.join(_paths.ROOT, vecs, 'vecs.npy'), mmap_mode='r')
+        vecs_path = os.path.join(_resolve_asset(vecs), 'vecs.npy')
+        v = np.load(vecs_path, mmap_mode='r')
         if len(v) != len(self.ps.titles):
             raise ValueError('문서 벡터 {}개 ≠ 색인 문서 {}개'.format(len(v), len(self.ps.titles)))
-        self.vecs = np.asarray(v, dtype=np.float32)
+        # float16 mmap을 그대로 유지하고 질의 시 청크 내적한다 (RAM ~1.4GB 복사 방지).
+        self.vecs = v
+        self._last_bm25 = 0.0
+        self._last_cos = 0.0
+
+    def close(self):
+        self.vecs = None
 
     def doc_passages(self, d):
         lo, hi = np.searchsorted(self.ps.doc, [d, d + 1])
@@ -81,7 +113,10 @@ class Hybrid:
 
     def bm25_docs(self, q):
         docs, best = [], {}
-        for p, s in top_passages(self.bm, self.ps, terms_of(None, q), self.depth * 4):
+        self._last_bm25 = 0.0
+        for p, s in top_passages(self.bm, self.ps, query_terms(q), self.depth * 4):
+            if not docs:
+                self._last_bm25 = float(s)
             d = int(self.ps.doc[p])
             if d not in best:
                 best[d] = p
@@ -90,40 +125,93 @@ class Hybrid:
                     break
         return docs, best
 
+    def _dot_all(self, qv):
+        n = len(self.vecs)
+        if self.vecs.dtype == np.float32:
+            return self.vecs @ qv
+        scores = np.empty(n, dtype=np.float32)
+        for i in range(0, n, DOT_CHUNK):
+            scores[i:i + DOT_CHUNK] = self.vecs[i:i + DOT_CHUNK].astype(np.float32) @ qv
+        return scores
+
     def dense_docs(self, q, qv=None):
         qv = self.enc.encode([q], True)[0] if qv is None else qv
-        s = self.vecs @ qv
-        top = np.argpartition(-s, self.depth)[:self.depth]
-        return [int(i) for i in top[np.argsort(-s[top])]], qv
+        n = len(self.vecs)
+        if n == 0:
+            self._last_cos = 0.0
+            return [], qv
+        s = self._dot_all(qv)
+        k = min(self.depth, n)
+        if k >= n:
+            top = np.argsort(-s)
+        else:
+            top = np.argpartition(-s, k)[:k]
+            top = top[np.argsort(-s[top])]
+        self._last_cos = float(s[top[0]]) if len(top) else 0.0
+        return [int(i) for i in top], qv
 
     def ranked(self, q):
-        """(RRF 문서 순서, BM25 최고 문단 dict, 질문 벡터)."""
+        """(RRF 문서 순서, BM25 최고 문단 dict, 질문 벡터, RRF 점수 dict)."""
         bdocs, best = self.bm25_docs(q)
         ddocs, qv = self.dense_docs(q)
         sc = collections.defaultdict(float)
         for r in (bdocs, ddocs):
             for i, d in enumerate(r):
                 sc[d] += 1 / (RRF_K + i + 1)
+        for d in list(sc):
+            pen = homonym_penalty(q, self.ps.titles[d])
+            if pen < 1.0:
+                sc[d] *= pen
+        matcher = getattr(self.search, 'title_matches', None)
+        if callable(matcher):
+            for rank, d in enumerate(matcher(q)[:2]):
+                title = self.ps.titles[d]
+                if '(' not in title and (d in sc or is_overview_query(q, title)):
+                    sc[d] += (1.6 if rank == 0 else 0.8) / (RRF_K + 1)
         return sorted(sc, key=lambda d: -sc[d]), best, qv, sc
 
     def best_passage(self, d, q, best):
+        ps = list(self.doc_passages(d))
+        if not ps:
+            return None
+        title = self.ps.titles[d]
+        if is_overview_query(q, title):
+            return ps[0]
         if d in best:
             return best[d]
-        qb = bigrams(q)
-        return max(self.doc_passages(d), key=lambda p: len(qb & bigrams(self.ps[p][1])))
+        qb = set(query_terms(q)) or bigrams(q)
+        return max(ps, key=lambda p: (len(qb & bigrams(self.ps[p][1])), -p))
+
+    def is_relevant(self, hits, rag_min):
+        if not hits:
+            return False
+        return self._last_cos >= self.dense_min or (
+            self._last_bm25 >= float(rag_min) and self._last_cos >= DENSE_BM25_FLOOR
+        )
 
     def __call__(self, q, k=3):
         order, best, _, sc = self.ranked(q)
         out = []
-        for d in order[:k]:
-            t, x = self.ps[self.best_passage(d, q, best)]
+        for d in order:
+            p = self.best_passage(d, q, best)
+            if p is None:
+                continue
+            t, x = self.ps[p]
             out.append((t, x, sc[d]))
+            if len(out) == k:
+                break
         return out
 
 
 class Rerank:
     def __init__(self, hybrid, n_docs=8, per_doc=3):
         self.hy, self.n_docs, self.per_doc = hybrid, n_docs, per_doc
+
+    def is_relevant(self, hits, rag_min):
+        return self.hy.is_relevant(hits, rag_min)
+
+    def close(self):
+        self.hy.close()
 
     def candidates(self, q, order, best):
         qb, cand = bigrams(q), []

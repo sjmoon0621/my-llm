@@ -10,6 +10,13 @@ from contextlib import closing
 
 WEEK = '월화수목금토일'
 RANGES = ('오늘', '내일', '이번 주', '다음 주', '이번 달')
+MAX_RESULT_CHARS = 300
+
+
+def _clip(text, limit=MAX_RESULT_CHARS):
+    if len(text) <= limit:
+        return text
+    return text[:limit - 1].rstrip() + '…'
 
 
 def _date(expr, now):
@@ -21,6 +28,13 @@ def _date(expr, now):
     m = re.match(r'(\d{1,3})일\s*(?:뒤|후)', expr)
     if m:
         return today + datetime.timedelta(days=int(m[1])), expr[m.end():]
+    m = re.match(r'(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?!\d)', expr)
+    if m:
+        try:
+            d = datetime.date(int(m[1]), int(m[2]), int(m[3]))
+        except ValueError:
+            return None
+        return d, expr[m.end():]
     m = re.match(r'(?:(\d{4})년\s*)?(\d{1,2})월\s*(\d{1,2})일', expr)
     if m:
         year = int(m[1]) if m[1] else today.year
@@ -48,13 +62,17 @@ def parse_when(expr, now):
     if got is None:
         return None
     d, rest = got
+    m_named = re.fullmatch(r'\s*(정오|자정)(?:에)?\s*', rest)
+    if m_named:
+        h = 12 if m_named[1] == '정오' else 0
+        return datetime.datetime.combine(d or now.date(), datetime.time(h, 0))
     m = re.fullmatch(r'\s*(오전|오후|아침|저녁|밤|새벽|낮)?\s*(\d{1,2})시(?:\s*(반)|\s*(\d{1,2})분)?(?:에)?\s*', rest)
     if not m:
         return None
     half, h, mi = m[1], int(m[2]), 30 if m[3] else int(m[4] or 0)
     if half in ('오후', '저녁', '밤', '낮') and h < 12 and not (half == '낮' and h >= 10):
         h += 12
-    elif half in ('오전', '새벽') and h == 12:
+    elif half in ('오전', '새벽', '밤') and h == 12:
         h = 0
     elif half is None and 1 <= h <= 6:          # 그냥 "3시"는 오후로 본다 — 바꾼 시각이 결과에 보인다
         h += 12
@@ -113,14 +131,16 @@ class Organizer:
         return handler(rest)
 
     def _memo_rows(self, rows):
-        return '\n'.join('#{} {} ({})'.format(i, t, datetime.datetime.fromtimestamp(ts).strftime('%m-%d'))
-                         for i, t, ts in rows) or '메모 없음'
+        if not rows:
+            return '메모 없음'
+        return _clip('\n'.join('#{} {} ({})'.format(i, t, datetime.datetime.fromtimestamp(ts).strftime('%m-%d'))
+                               for i, t, ts in rows))
 
     def _memo_add(self, text):
         if not text:
             raise ValueError('메모 내용이 비었다')
         i, _ = self._run('INSERT INTO memos(text, created_at) VALUES(?,?)', (text, self.now().timestamp()))
-        return '저장함 #{} {}'.format(i, text)
+        return _clip('저장함 #{} {}'.format(i, text))
 
     def _memo_find(self, word):
         if not word:
@@ -136,18 +156,20 @@ class Organizer:
             raise ValueError('일정은 "때 | 할 일"이어야 한다')
         d = parse_when(when, self.now())
         if d is None:
-            return '날짜를 모르겠음: ' + when
+            return _clip('날짜를 모르겠음: ' + when)
         i, _ = self._run('INSERT INTO events(when_ts, text, created_at) VALUES(?,?,?)', (d.timestamp(), text, self.now().timestamp()))
-        return '추가함 #{} {} {}'.format(i, fmt_dt(d), text)
+        return _clip('추가함 #{} {} {}'.format(i, fmt_dt(d), text))
 
     def _schedule_list(self, text):
         span = range_of(text or '이번 주', self.now())
         if span is None:
-            return '날짜를 모르겠음: ' + text
+            return _clip('날짜를 모르겠음: ' + text)
         rows = self._run('SELECT id,when_ts,text FROM events WHERE done=0 AND when_ts>=? AND when_ts<? ORDER BY when_ts LIMIT 5',
                          (span[0].timestamp(), span[1].timestamp()))[1]
-        return '\n'.join('#{} {} {}'.format(i, fmt_dt(datetime.datetime.fromtimestamp(ts), short=True), t)
-                         for i, ts, t in rows) or '일정 없음'
+        if not rows:
+            return '일정 없음'
+        return _clip('\n'.join('#{} {} {}'.format(i, fmt_dt(datetime.datetime.fromtimestamp(ts), short=True), t)
+                               for i, ts, t in rows))
 
     def _schedule_done(self, ref):
         m = re.fullmatch(r'#?(\d+)', ref)
@@ -155,4 +177,4 @@ class Organizer:
         if not rows:
             return '일정 없음'
         self._run('UPDATE events SET done=1 WHERE id=?', (int(m[1]),))
-        return '완료 #{} {}'.format(m[1], rows[0][0])
+        return _clip('완료 #{} {}'.format(m[1], rows[0][0]))

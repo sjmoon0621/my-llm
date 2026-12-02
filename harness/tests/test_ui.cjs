@@ -355,6 +355,31 @@ async function main() {
   assert.equal(run('currentItems[1].status'), 'completed');
   assert.equal(elements.get('#context').textContent, 'prompt context');
 
+  // 스트리밍 delta가 올 때 #log 전체를 매번 비우지 않고 활성 말풍선만 증분 갱신한다.
+  run("setBusy({id:'stream-inc',conversationId:currentId,bot:null,restored:false})");
+  run("updateLiveBot({type:'delta',text:'첫 '})");
+  const liveBotEl = run('busyRequest.el');
+  assert(liveBotEl && liveBotEl._answer, 'incremental streaming binds the live bot element');
+  run("updateLiveBot({type:'delta',text:'토큰'})");
+  assert.equal(run('busyRequest.el'), liveBotEl, 'subsequent deltas keep the same DOM node without full rerender');
+  assert.equal(liveBotEl._answer.textContent, '첫 토큰');
+  run('setBusy(null)');
+
+  // 여러 400M 모델(best/last/gguf)이 최신순으로 보이고 정리된 이름과 형식 배지가 표시된다.
+  run('applyState(' + JSON.stringify({
+    ...readyState,
+    ckpt: '/runs/32_sft-v2_400M_2ep/sj-400m-sft-s7500-q8_0.gguf',
+    models: [
+      '/runs/31_sft-v2_400M_2ep/best.pt',
+      '/runs/32_sft-v2_400M_2ep/last.pt',
+      '/runs/32_sft-v2_400M_2ep/sj-400m-sft-s7500-q8_0.gguf',
+    ],
+  }) + ')');
+  assert(elements.get('#modelList').children[0].innerHTML.includes('GGUF'), 'newest GGUF model appears first');
+  assert(elements.get('#modelList').children[0].innerHTML.includes('400M · SFT v2 (run32 · 7.5k Q8)'), 'human-readable GGUF label is shown');
+  assert(elements.get('#modelList').children[1].innerHTML.includes('400M · SFT v2 (run32 · last)'), 'human-readable last.pt label is shown');
+  run('applyState(' + JSON.stringify(readyState) + ')');
+
   run('var judgedItem=' + JSON.stringify({type: 'bot', text: '뿌리에서', status: 'completed', complete: true,
     request_id: 'judge-me', tools: [{name: 'search', arg: '광합성', result: [{title: '광합성', text: '엽록체', score: 30}]}],
     meta: {mode: 'forced', decision: {label: 'search', backend: 'rules', abstained: false, fallback: true}}, feedback: null}));

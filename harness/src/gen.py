@@ -43,6 +43,24 @@ def checkpoint_tool_mode(ck, special, vocab_size):
     return mode
 
 
+def _resolve_device(device):
+    if isinstance(device, str) and device.startswith('cuda') and torch.cuda.is_available():
+        return device
+    if device == 'mps' and torch.backends.mps.is_available():
+        return 'mps'
+    return 'cpu'
+
+
+def _ckpt_name(ckpt):
+    abs_path = os.path.abspath(ckpt)
+    base = os.path.basename(abs_path)
+    stem = os.path.splitext(base)[0]
+    parent = os.path.basename(os.path.dirname(abs_path))
+    if base == 'best.pt' and parent:
+        return parent
+    return '{}-{}'.format(parent, stem) if parent and parent not in ('models', 'runs') else stem
+
+
 class LM:
     """LM(경로, 장치). 경로가 .gguf면 llama.cpp 엔진(GGUFLM)으로 만들어진다 — 호출부는 구분하지 않는다."""
     def __new__(cls, ckpt=None, *args, **kwargs):
@@ -51,8 +69,9 @@ class LM:
         return super().__new__(cls)
 
     def __init__(self, ckpt, device='cpu'):
-        dev = device if (device == 'cpu' or torch.backends.mps.is_available()) else 'cpu'
-        ck = torch.load(ckpt, map_location=dev, weights_only=False)
+        dev = _resolve_device(device)
+        # last.pt 등 옵티마이저가 포함된 큰 체크포인트를 GPU/MPS에 통째로 올리지 않도록 CPU에서 로드 후 모델만 옮긴다.
+        ck = torch.load(ckpt, map_location='cpu', weights_only=False)
         if not isinstance(ck, dict) or not isinstance(ck.get('cfg'), dict) or not isinstance(ck.get('tokenizer'), dict):
             raise ValueError('체크포인트 metadata가 없다')
         meta, cfg = ck['tokenizer'], ck['cfg']
@@ -76,15 +95,30 @@ class LM:
         if not isinstance(ck.get('model'), dict):
             raise ValueError('모델 state_dict가 없다')
         self.tok = BPE([tuple(m) for m in meta['merges']], list(meta['vocab']))
-        self.model = GPTv2(cfg, drop=0.0).to(dev)
-        self.model.load_state_dict(ck['model']); self.model.eval()
+        self.model = GPTv2(cfg, drop=0.0)
+        self.model.load_state_dict(ck['model'])
+        del ck
+        self.model = self.model.to(dev)
+        self.model.eval()
         self.dev, self.tdev, self.cfg, self.ckpt = dev, dev, cfg, ckpt
         self.block = cfg['block_size']
         self.special = special
         self.tool_mode = tool_mode
         self.ban = self.tok.unk_ids
         self.n_params = sum(p.numel() for p in self.model.parameters())
-        self.name = os.path.basename(os.path.dirname(os.path.abspath(ckpt)))
+        self.name = _ckpt_name(ckpt)
+
+    def close(self):
+        if getattr(self, 'dev', 'cpu') == 'mps' and hasattr(torch, 'mps'):
+            try:
+                torch.mps.empty_cache()
+            except Exception:
+                pass
+        elif isinstance(getattr(self, 'dev', 'cpu'), str) and self.dev.startswith('cuda') and torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     def info(self):
         c = self.cfg
@@ -113,10 +147,11 @@ class LM:
 
     @torch.no_grad()
     def generate(self, ids, n=300, temp=0.7, top_k=50, rep=1.2, stop=None, allow=None,
-                 cancel_event=None, stop_state=None):
+                 cancel_event=None, stop_state=None, seed_gen=None):
         """ids(프롬프트)에 이어 최대 n토큰. 토큰 id를 하나씩 yield. stop 토큰은 내보내지 않는다.
 
         allow: 이 호출 동안 허용할 토큰 id 집합 (None이면 전부). 문법 제약용.
+        seed_gen: 이전 호출에서 이미 생성된 토큰 id (반복 페널티 이어받기용).
         """
         if stop_state is not None:
             stop_state.clear()
@@ -130,7 +165,7 @@ class LM:
         if cancel_event is not None and cancel_event.is_set():
             raise GenerationCancelled()
         st, cur = self._start(), list(ids)
-        gen = []
+        gen = list(seed_gen or ())
         allow_mask = None
         if allow is not None:
             allow_mask = torch.full((self.cfg['vocab_size'],), float('-inf'), device=self.tdev)
@@ -139,8 +174,10 @@ class LM:
             if cancel_event is not None and cancel_event.is_set():
                 raise GenerationCancelled()
             lg = self._step(st, cur)
-            for t in set(gen):
-                lg[t] = lg[t] * rep if lg[t] < 0 else lg[t] / rep
+            if gen and rep != 1.0:
+                seen = torch.tensor(list(set(gen)), dtype=torch.long, device=lg.device)
+                vals = lg[seen]
+                lg[seen] = torch.where(vals < 0, vals * rep, vals / rep)
             lg = lg / max(1e-6, temp)
             if self.ban:
                 lg[self.ban] = float('-inf')
@@ -198,7 +235,15 @@ class GGUFLM(LM):
         self.ban, self.n_params = self.tok.unk_ids, meta['n_params']
         self.name = os.path.splitext(os.path.basename(ckpt))[0]
         self._kv = []
-        atexit.register(self.llama.close)       # 안 닫고 끝나면 Metal 해제 순서 때문에 종료 때 abort가 난다
+        atexit.register(self.close)             # 안 닫고 끝나면 Metal 해제 순서 때문에 종료 때 abort가 난다
+
+    def close(self):
+        atexit.unregister(self.close)
+        llama = getattr(self, 'llama', None)
+        if llama is not None:
+            self.llama = None
+            self._kv = []
+            llama.close()
 
     def _start(self):
         return {'first': True}

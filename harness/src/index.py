@@ -98,13 +98,26 @@ class Passages:
         with open(os.path.join(d, 'titles.json'), encoding='utf-8') as f:
             self.titles = json.load(f)
         self.f = open(os.path.join(d, 'passages.txt'), 'rb')
+        self._fd = self.f.fileno()
+
+    def close(self):
+        if getattr(self, 'f', None) is not None:
+            self.f.close()
+            self.f = None
+            self._fd = None
 
     def __len__(self):
         return len(self.doc)
 
     def __getitem__(self, i):
-        self.f.seek(self.off[i])
-        return self.titles[self.doc[i]], self.f.read(self.off[i + 1] - self.off[i]).decode('utf-8').rstrip('\n')
+        start = int(self.off[i])
+        size = int(self.off[i + 1] - start)
+        if hasattr(os, 'pread') and self._fd is not None:
+            raw = os.pread(self._fd, size, start)
+        else:
+            self.f.seek(start)
+            raw = self.f.read(size)
+        return self.titles[self.doc[i]], raw.decode('utf-8').rstrip('\n')
 
 
 def build_index(a):

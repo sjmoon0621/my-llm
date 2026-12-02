@@ -1,5 +1,6 @@
 """로컬 웹 UI 서버 — SQLite 영구 저장, SSE 생성, 취소, 비동기 모델 관리."""
 import argparse
+import gc
 import json
 import os
 import select
@@ -19,11 +20,15 @@ from organizer import Organizer
 from store import Store
 
 APP = os.path.join(_paths.BUNDLE, 'app', 'index.html')
-DEFAULTS = dict(rag_min=25.0, rag_k=1, keep_turns=0, temp=0.7, n=300, rep=1.2,
+DEFAULTS = dict(rag_min=20.0, rag_k=2, rag_compress=3, search_assist=True, retriever='hybrid',
+                keep_turns=0, temp=0.7, n=300, rep=1.2,
                 tools={'calc': True, 'clock': True, 'search': True, 'memo': True, 'schedule': True}, default_ckpt=None)
 S = dict(lm=None, sess=None, store=None, cfg=None, status='시작 중', load_error=None, loading=False,
          device='cpu', generation_lock=threading.Lock(), state_lock=threading.RLock(),
-         load_lock=threading.Lock(), load_thread=None, tasks={}, tasks_lock=threading.Lock(), stopping=False)
+         load_lock=threading.Lock(), load_thread=None, tasks={}, tasks_lock=threading.Lock(), stopping=False,
+         search=None, bm25_search=None, hybrid_search=None, search_dir=None,
+         retriever_active=None, hybrid_available=False,
+         router=None, router_ready=False, organizer=None, organizer_path=None)
 
 
 def initialize(db_path=None):
@@ -44,6 +49,8 @@ def _apply_settings(sess):
     settings = _settings()
     sess.rag_min = float(settings.get('rag_min', DEFAULTS['rag_min']))
     sess.rag_k = int(settings.get('rag_k', DEFAULTS['rag_k']))
+    sess.rag_compress = int(settings.get('rag_compress', DEFAULTS['rag_compress']))
+    sess.search_assist = bool(settings.get('search_assist', DEFAULTS['search_assist']))
     sess.keep_turns = int(settings.get('keep_turns', 0))
     wanted_n = int(settings.get('n', 300))
     actual_n = min(wanted_n, sess.lm.block - 2)
@@ -53,11 +60,14 @@ def _apply_settings(sess):
         S['store'].set_settings({'n': actual_n})
     wanted = settings.get('tools') or DEFAULTS['tools']
     for name in sess.tools:
-        sess.tools[name] = bool(wanted.get(name, sess.tools[name])) and (name != 'search' or sess.search is not None)
+        available = ((name != 'search' or sess.search is not None)
+                     and (name not in ('memo', 'schedule') or sess.organizer is not None))
+        sess.tools[name] = bool(wanted.get(name, sess.tools[name])) and available
 
 
 def _persist_session(sess):
     S['store'].set_settings(dict(rag_min=sess.rag_min, rag_k=sess.rag_k,
+                                  rag_compress=sess.rag_compress, search_assist=sess.search_assist,
                                   keep_turns=sess.keep_turns, temp=sess.gen['temp'],
                                   n=sess.gen['n'], rep=sess.gen['rep'], tools=dict(sess.tools)))
 
@@ -68,47 +78,127 @@ def state():
     models_dir = settings.get('models_dir') or S['cfg']['models_dir']
     with S['state_lock']:
         lm, sess = S['lm'], S['sess']
+        found_models = commands.models(models_dir)
+        labels = {p: commands.model_label(p) for p in found_models}
+        if lm is not None and getattr(lm, 'ckpt', None):
+            labels.setdefault(lm.ckpt, commands.model_label(lm.ckpt))
         common = dict(ready=lm is not None, status=S['status'], loading=S['loading'],
-                      load_error=S['load_error'], models=commands.models(models_dir),
+                      load_error=S['load_error'], models=found_models, model_labels=labels,
                       models_dir=models_dir, index_dir=settings.get('index_dir') or S['cfg']['index_dir'],
                       default_ckpt=settings.get('default_ckpt'), commands=commands.PALETTE_COMMANDS,
-                      mode=sess.mode if sess is not None else None)
+                      mode=sess.mode if sess is not None else None,
+                      retriever=settings.get('retriever', DEFAULTS['retriever']),
+                      retriever_active=S.get('retriever_active'),
+                      hybrid_available=bool(S.get('hybrid_available')))
         if lm is None:
             return dict(common, model=None, ckpt=None, block=None,
                         tools=settings.get('tools') or DEFAULTS['tools'],
-                        rag_min=settings.get('rag_min', 25.0), rag_k=settings.get('rag_k', 1),
+                        rag_min=settings.get('rag_min', DEFAULTS['rag_min']),
+                        rag_k=settings.get('rag_k', DEFAULTS['rag_k']),
+                        rag_compress=settings.get('rag_compress', DEFAULTS['rag_compress']),
+                        search_assist=settings.get('search_assist', DEFAULTS['search_assist']),
                         keep_turns=settings.get('keep_turns', 0), temp=settings.get('temp', 0.7),
                         n=settings.get('n', 300), rep=settings.get('rep', 1.2), top_k=50)
         return dict(commands.state(sess, lm, models_dir), **common)
 
 
+def _get_search(index_dir, retriever_mode=None):
+    mode = retriever_mode or _settings().get('retriever', DEFAULTS['retriever'])
+    bm25 = S.get('bm25_search')
+    if bm25 is None or S.get('search_dir') != index_dir:
+        old_bm25 = bm25
+        old_hy = S.get('hybrid_search')
+        S['hybrid_search'] = None
+        if old_hy is not None and hasattr(old_hy, 'close'):
+            old_hy.close()
+        from tools import Search
+        try:
+            bm25 = Search(index_dir)
+        except FileNotFoundError as e:
+            S['search'], S['bm25_search'], S['search_dir'] = None, None, None
+            S['retriever_active'], S['hybrid_available'] = None, False
+            return None, str(e)
+        if old_bm25 is not None and old_bm25 is not bm25 and hasattr(old_bm25, 'close'):
+            old_bm25.close()
+        S['bm25_search'], S['search_dir'] = bm25, index_dir
+        try:
+            import retrieve
+            S['hybrid_available'] = retrieve.hybrid_available(bm25)
+        except Exception:
+            S['hybrid_available'] = False
+    if mode == 'hybrid' and S.get('hybrid_available'):
+        hy = S.get('hybrid_search')
+        if hy is None:
+            try:
+                import retrieve
+                hy = retrieve.Hybrid(bm25)
+                S['hybrid_search'] = hy
+            except Exception:
+                S['hybrid_available'] = False
+                hy = None
+        if hy is not None:
+            S['search'], S['retriever_active'] = hy, 'hybrid'
+            return hy, None
+    S['search'], S['retriever_active'] = bm25, 'bm25'
+    return bm25, None
+
+
+def _get_router():
+    if not S.get('router_ready'):
+        S['router'] = build_router(S['cfg'])
+        S['router_ready'] = True
+    return S['router']
+
+
+def _get_organizer():
+    db_path = S['cfg']['db_path']
+    if S.get('organizer') is None or S.get('organizer_path') != db_path:
+        S['organizer'] = Organizer(db_path)
+        S['organizer_path'] = db_path
+    return S['organizer']
+
+
+def _close_lm(lm):
+    if lm is not None and hasattr(lm, 'close'):
+        try:
+            lm.close()
+        except Exception:
+            pass
+
+
 def _load_worker(ckpt, set_default=False):
-    from tools import Search
     with S['load_lock']:
         with S['state_lock']:
             S['loading'], S['load_error'] = True, None
-            S['status'] = '모델 로드 중: ' + os.path.basename(os.path.dirname(ckpt) or ckpt)
+            S['status'] = '모델 로드 중: ' + commands.model_label(ckpt)
+        candidate = None
+        old_lm = None
         try:
             candidate = LM(ckpt, S['device'])
             index_dir = _settings().get('index_dir') or S['cfg']['index_dir']
-            try:
-                search = Search(index_dir); search_note = None
-            except FileNotFoundError as e:
-                search, search_note = None, str(e)
-            candidate_session = Session(candidate, search, router=build_router(S['cfg']),
-                                        organizer=Organizer(S['cfg']['db_path']))
+            search, search_note = _get_search(index_dir)
+            candidate_session = Session(candidate, search, router=_get_router(),
+                                        organizer=_get_organizer())
             if S['stopping']:
+                _close_lm(candidate)
                 return
             with S['generation_lock']:
                 with S['state_lock']:
                     # 로드 중 바뀐 설정까지 새 세션에 적용한 뒤 한 번에 교체한다.
                     _apply_settings(candidate_session)
+                    old_lm = S['lm']
                     S['lm'], S['sess'] = candidate, candidate_session
                     S['status'] = '준비됨' if search_note is None else '준비됨 · search 없음'
                     S['load_error'] = None
             if set_default:
                 S['store'].set_settings({'default_ckpt': os.path.abspath(ckpt)})
+            if old_lm is not None and old_lm is not candidate:
+                _close_lm(old_lm)
+                old_lm = None
+                gc.collect()
         except Exception as e:
+            if candidate is not None and candidate is not S.get('lm'):
+                _close_lm(candidate)
             with S['state_lock']:
                 S['load_error'] = str(e)
                 S['status'] = '모델 로드 실패' + (' · 기존 모델 유지' if S['lm'] is not None else '')
@@ -121,11 +211,18 @@ def load_async(ckpt=None, set_default=False):
     initialize()
     settings = _settings()
     models_dir = settings.get('models_dir') or S['cfg']['models_dir']
-    ckpt = ckpt or settings.get('default_ckpt') or (commands.models(models_dir) or [None])[-1]
+    if ckpt:
+        ckpt = commands.resolve_model(str(ckpt), models_dir)
+    else:
+        default_ckpt = settings.get('default_ckpt')
+        if default_ckpt and os.path.isfile(os.path.abspath(os.path.expanduser(str(default_ckpt)))):
+            ckpt = os.path.abspath(os.path.expanduser(str(default_ckpt)))
+        else:
+            ckpt = (commands.models(models_dir) or [None])[-1]
     if not ckpt:
         with S['state_lock']:
             S['status'], S['load_error'], S['loading'] = '모델을 선택해 주세요', None, False
-        return False
+        return None
     ckpt = os.path.abspath(os.path.expanduser(str(ckpt)))
     if not os.path.isfile(ckpt):
         raise ValueError('모델 파일이 없다: ' + ckpt)
@@ -135,7 +232,7 @@ def load_async(ckpt=None, set_default=False):
         S['loading'] = True
     thread = threading.Thread(target=_load_worker, args=(ckpt, set_default), daemon=True)
     S['load_thread'] = thread; thread.start()
-    return True
+    return ckpt
 
 
 def sse(event):
@@ -216,8 +313,11 @@ class H(BaseHTTPRequestHandler):
                 S['store'].set_settings({'models_dir': directory}); self._json({'state': state()}); return
             if path == '/api/models/rescan': self._json({'state': state()}); return
             if path == '/api/models/load':
-                ckpt = body.get('ckpt'); load_async(ckpt, bool(body.get('set_default')))
-                self._json({'accepted': True, 'status': 'loading', 'ckpt': os.path.abspath(os.path.expanduser(str(ckpt)))}, 202); return
+                ckpt = body.get('ckpt')
+                if not isinstance(ckpt, str) or not ckpt.strip():
+                    raise ValueError('모델 경로가 필요하다')
+                resolved = load_async(ckpt, bool(body.get('set_default')))
+                self._json({'accepted': True, 'status': 'loading', 'ckpt': resolved}, 202); return
             if path == '/api/import-local': self._json({'imported': S['store'].import_local(body.get('conversations'))}); return
             if path == '/api/feedback':
                 saved = S['store'].set_feedback(body.get('request_id'), body.get('verdict'),
@@ -226,17 +326,28 @@ class H(BaseHTTPRequestHandler):
             if path == '/api/cmd': self._command(body); return
             if path == '/api/chat': self._chat(body); return
             self._json({'error': 'not found'}, 404)
-        except (ValueError, KeyError) as e: self._json({'error': str(e)}, 400)
+        except (ValueError, KeyError) as e:
+            msg = e.args[0] if isinstance(e, KeyError) and e.args else str(e)
+            self._json({'error': str(msg)}, 400)
         except RuntimeError as e: self._json({'error': str(e)}, 409)
         except Exception as e: self._json({'error': str(e)}, 500)
 
     def _settings(self, values):
         if not isinstance(values, dict): raise ValueError('settings 객체가 필요하다')
-        allowed, out = {'rag_min','rag_k','keep_turns','temp','n','rep','tools'}, {}
+        allowed = {'rag_min', 'rag_k', 'rag_compress', 'search_assist', 'retriever',
+                   'keep_turns', 'temp', 'n', 'rep', 'tools'}
+        out = {}
         if set(values) - allowed: raise ValueError('알 수 없는 설정이 있다')
         lm = S['lm']
         if 'rag_min' in values: out['rag_min'] = commands._finite(values['rag_min'], 'rag 문턱', 0, 1000000)
         if 'rag_k' in values: out['rag_k'] = commands._integer(values['rag_k'], '지문 개수', 1, 5)
+        if 'rag_compress' in values: out['rag_compress'] = commands._integer(values['rag_compress'], '문장 압축', 0, 6)
+        if 'search_assist' in values:
+            if not isinstance(values['search_assist'], bool): raise ValueError('search_assist는 bool이어야 한다')
+            out['search_assist'] = values['search_assist']
+        if 'retriever' in values:
+            if values['retriever'] not in ('hybrid', 'bm25'): raise ValueError('검색 방식은 hybrid 또는 bm25여야 한다')
+            out['retriever'] = values['retriever']
         if 'keep_turns' in values: out['keep_turns'] = commands._integer(values['keep_turns'], '이력 턴 수', 0, 100)
         if 'temp' in values: out['temp'] = commands._finite(values['temp'], 'temperature', .05, 5)
         if 'n' in values: out['n'] = commands._integer(values['n'], '생성 토큰', 1, (lm.block - 2) if lm else 100000)
@@ -249,6 +360,15 @@ class H(BaseHTTPRequestHandler):
                 current[key] = value
             out['tools'] = current
         S['store'].set_settings(out)
+        if 'retriever' in out:
+            index_dir = _settings().get('index_dir') or S['cfg']['index_dir']
+            with S['generation_lock']:
+                search, _ = _get_search(index_dir, out['retriever'])
+                with S['state_lock']:
+                    if S['sess'] is not None:
+                        S['sess'].search = search
+                        _apply_settings(S['sess'])
+            return
         with S['state_lock']:
             if S['sess'] is not None: _apply_settings(S['sess'])
 
@@ -305,8 +425,8 @@ class H(BaseHTTPRequestHandler):
                 self._json({'action': 'model', 'message': '', 'state': state(),
                             'conversation': S['store'].conversation(cid)})
                 return
-            load_async(arg, True)
-            self._json({'action': 'model-loading', 'message': '모델 로드 시작', 'state': state(),
+            resolved = load_async(arg, True)
+            self._json({'action': 'model-loading', 'message': '모델 로드 시작', 'ckpt': resolved, 'state': state(),
                         'conversation': S['store'].conversation(cid)}, 202)
             return
         if cmd == 'help' and not arg:
@@ -369,7 +489,9 @@ class H(BaseHTTPRequestHandler):
                 for event in generator:
                     if event[0] == 'tool':
                         _, name, arg, result = event
-                        if name == 'search': result = [dict(title=t, text=x, score=round(score, 1)) for t, x, score in result]
+                        if name == 'search':
+                            result = [dict(title=t, text=x, score=round(score, 4 if abs(score) < 1 else 1))
+                                      for t, x, score in result]
                         if name:
                             S['store'].add_tool(rid, name, arg, result)
                             self.wfile.write(sse({'type':'tool','name':name,'arg':arg,'result':result}))
@@ -387,9 +509,10 @@ class H(BaseHTTPRequestHandler):
                         meta = dict(prompt_tokens=last['prompt_tokens'], gen_tokens=n, sec=sec,
                                     mode=last.get('mode'), decision=last.get('decision'), ckpt=last.get('ckpt'),
                                     ctx=commands.ctx(sess, lm, cid))
-                        self.wfile.write(sse(dict(type='done',request_id=rid,status='completed',n=n,sec=round(sec,2),
-                                                 prompt_tokens=last['prompt_tokens'],ctx=meta['ctx']))); self.wfile.flush()
                         S['store'].finish_request(rid, 'completed', final_text, meta=meta)
+                        self.wfile.write(sse(dict(type='done',request_id=rid,status='completed',n=n,sec=round(sec,2),
+                                                 prompt_tokens=last['prompt_tokens'],mode=last.get('mode'),
+                                                 decision=last.get('decision'),ctx=meta['ctx']))); self.wfile.flush()
             finally:
                 S['generation_lock'].release()
         except GenerationCancelled:
@@ -457,7 +580,16 @@ def stop(srv, shutdown=True):
     if S['store'] is not None and workers_done and loader_done:
         S['store'].close(); S['store'] = None
     with S['state_lock']:
+        old_lm = S['lm']
+        old_hy, old_bm25 = S.get('hybrid_search'), S.get('bm25_search')
         S['lm'], S['sess'], S['loading'], S['load_thread'] = None, None, False, None
+        S['search'], S['bm25_search'], S['hybrid_search'], S['search_dir'] = None, None, None, None
+        S['retriever_active'], S['hybrid_available'] = None, False
+        S['router'], S['router_ready'] = None, False
+        S['organizer'], S['organizer_path'] = None, None
+    _close_lm(old_lm)
+    if old_hy is not None and hasattr(old_hy, 'close'): old_hy.close()
+    if old_bm25 is not None and hasattr(old_bm25, 'close'): old_bm25.close()
 
 
 def main():

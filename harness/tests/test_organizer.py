@@ -21,7 +21,9 @@ class OrganizerTest(unittest.TestCase):
     def test_when(self):
         for text, want in (('내일 오후 3시', (2026, 11, 26, 15, 0)), ('다음 주 화요일 오전 9시 반', (2026, 12, 1, 9, 30)),
                            ('3일 뒤 오후 12시', (2026, 11, 28, 12, 0)), ('1월 2일 오전 10시', (2027, 1, 2, 10, 0)),
-                           ('오늘 15시', (2026, 11, 25, 15, 0))):
+                           ('오늘 15시', (2026, 11, 25, 15, 0)), ('내일 밤 12시', (2026, 11, 26, 0, 0)),
+                           ('내일 정오', (2026, 11, 26, 12, 0)), ('내일 자정', (2026, 11, 26, 0, 0)),
+                           ('2026-12-01 오후 3시', (2026, 12, 1, 15, 0))):
             self.assertEqual(parse_when(text, NOW), datetime.datetime(*want), text)
         for text in ('그때쯤', '내일', '13월 1일 오후 3시', '2월 30일 오전 9시', '오늘 오후 25시'):
             self.assertIsNone(parse_when(text, NOW), text)
@@ -40,6 +42,14 @@ class OrganizerTest(unittest.TestCase):
         self.assertEqual(self.org('memo', 'find 100%'), '메모 없음')
         with self.assertRaises(ValueError):
             self.org('memo', 'delete 1')
+
+    def test_result_capped_at_300_chars(self):
+        for i in range(5):
+            out = self.org('memo', 'add ' + ('가' * 120) + str(i))
+            self.assertLessEqual(len(out), 300)
+        listed = self.org('memo', 'list')
+        self.assertLessEqual(len(listed), 300)
+        self.assertTrue(listed.endswith('…'))
 
 
 class SearchAssistTest(unittest.TestCase):

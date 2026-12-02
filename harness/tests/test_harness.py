@@ -12,11 +12,13 @@ sys.path.insert(0, str(ROOT / 'harness' / 'src'))
 sys.path.insert(0, str(ROOT / 'src'))
 
 import commands
+from bm25 import BM25, query_terms
 from bpe import BPE, BYTE_TOK, EOT, UNK
-from gen import GenerationCancelled, Streamer, checkpoint_tool_mode
+from gen import GGUFLM, GenerationCancelled, Streamer, _ckpt_name, _resolve_device, checkpoint_tool_mode
 from index import Passages, passages, top_passages
 from loop import ContextBudgetError, Session, ToolProtocolError
-from tools import calc, find_expr, route, wants_search
+import retrieve
+from tools import calc, compress_passage, find_expr, homonym_penalty, is_overview_query, route, wants_search
 
 
 class CharTokenizer:
@@ -107,7 +109,7 @@ class ScriptedLM:
             from gen import GenerationCancelled
             raise GenerationCancelled()
         output, terminal = self.outputs.pop(0)
-        self.calls.append(dict(ids=list(ids), n=n, stop=set(stop or ())))
+        self.calls.append(dict(ids=list(ids), n=n, stop=set(stop or ()), kwargs=dict(kwargs)))
         if stop_state is not None:
             stop_state.clear(); stop_state.update(token=None, exhausted=False)
         emitted = list(output[:n])
@@ -480,6 +482,212 @@ class HarnessTests(unittest.TestCase):
             self.assertIn(str(nested), found)
             self.assertEqual(state['models'], found)
             self.assertTrue(state['ready'])
+
+    def test_auto_protocol_streams_immediately_without_64_token_probe_buffer(self):
+        class YieldTrackingLM(ScriptedLM):
+            def __init__(self):
+                super().__init__('auto', [([ord('첫')], None), ([ord('둘'), ord('셋')], 1003)], block=128)
+
+        lm = YieldTrackingLM()
+        sess = Session(lm)
+        sess.gen['n'] = 80
+        stream = sess.step('안녕')
+        self.assertEqual(next(stream)[0], 'tool')
+        self.assertEqual(next(stream)[0], 'prompt')
+        first_tok = next(stream)
+        self.assertEqual(first_tok, ('token', ord('첫')))
+        # 첫 토큰을 내보낸 시점에 아직 두 번째 generate 호출(본문 스트리밍)은 시작 전이어야 한다.
+        self.assertEqual(len(lm.calls), 1)
+        rest = list(stream)
+        self.assertEqual([e[1] for e in rest if e[0] == 'token'], [ord('둘'), ord('셋')])
+        self.assertEqual(len(lm.calls), 2)
+        self.assertEqual(lm.calls[1]['n'], 79)
+        self.assertEqual(lm.calls[1]['kwargs'].get('seed_gen'), [ord('첫')])
+
+    def test_forced_calc_uses_greedy_decoding_and_memo_never_falls_through_to_clock(self):
+        lm = ScriptedLM('forced', [(list(map(ord, ' 2+2')), 1005), ([ord('4')], 1003)], block=128)
+        sess = Session(lm, router=lambda *a, **k: 'calc')
+        sess.gen.update(n=12, temp=0.8, top_k=40, rep=1.3)
+        events = list(sess.step('둘 더하기 둘'))
+        self.assertEqual(next(e for e in events if e[0] == 'tool')[1:4], ('calc', '2+2', '4'))
+        self.assertEqual(lm.calls[0]['kwargs']['top_k'], 1)
+        self.assertEqual(lm.calls[0]['kwargs']['rep'], 1.0)
+        self.assertLessEqual(lm.calls[0]['kwargs']['temp'], 1e-3)
+
+        # organizer 없이 memo/schedule이 라우팅돼도 clock()으로 오실행하지 않아야 한다.
+        lm2 = ScriptedLM('forced', [([ord('답')], 1003)], block=128)
+        sess2 = Session(lm2, router=lambda *a, **k: 'memo', organizer=None)
+        sess2.tools['memo'] = True
+        sess2.gen['n'] = 8
+        with mock.patch('loop.clock', side_effect=AssertionError('clock must not run for memo')):
+            events2 = list(sess2.step('메모해줘'))
+        self.assertIsNone(next(e for e in events2 if e[0] == 'tool')[1])
+
+        # auto 모드에서 organizer 없이 memo가 켜져 호출되면 ToolProtocolError로 차단한다.
+        lm3 = ScriptedLM('auto', [([1004], None), (list(map(ord, 'memo add 테스트')), 1005)], block=128)
+        sess3 = Session(lm3, organizer=None)
+        sess3.tools['memo'] = True
+        sess3.gen['n'] = 12
+        with self.assertRaisesRegex(ToolProtocolError, '비활성화'):
+            list(sess3.step('메모해줘'))
+
+    def test_device_resolution_ckpt_name_and_gguf_close(self):
+        with mock.patch('gen.torch.cuda.is_available', return_value=True):
+            self.assertEqual(_resolve_device('cuda'), 'cuda')
+            self.assertEqual(_resolve_device('cuda:0'), 'cuda:0')
+        with mock.patch('gen.torch.cuda.is_available', return_value=False):
+            self.assertEqual(_resolve_device('cuda'), 'cpu')
+        self.assertEqual(_ckpt_name('/runs/32_sft-v2_400M_2ep/best.pt'), '32_sft-v2_400M_2ep')
+        self.assertEqual(_ckpt_name('/runs/32_sft-v2_400M_2ep/last.pt'), '32_sft-v2_400M_2ep-last')
+        self.assertEqual(_ckpt_name('/runs/32_sft-v2_400M_2ep/snap_5000.pt'), '32_sft-v2_400M_2ep-snap_5000')
+
+        closed = []
+        fake_gguf = object.__new__(GGUFLM)
+        fake_gguf.llama = type('Llama', (), {'close': lambda self: closed.append(True)})()
+        fake_gguf._kv = [1, 2, 3]
+        fake_gguf.close()
+        fake_gguf.close()
+        self.assertEqual(closed, [True])
+        self.assertIsNone(fake_gguf.llama)
+        self.assertEqual(fake_gguf._kv, [])
+
+    def test_models_discovery_includes_last_snap_gguf_and_resolve_model(self):
+        with tempfile.TemporaryDirectory() as d:
+            r31 = Path(d, '31_sft-v2_400M_2ep'); r31.mkdir()
+            r32 = Path(d, '32_sft-v2_400M_2ep'); r32.mkdir()
+            (r31 / 'best.pt').touch()
+            (r32 / 'best.pt').touch()
+            (r32 / 'last.pt').touch()
+            (r32 / 'snap_5000.pt').touch()
+            (r32 / 'model-q8_0.gguf').touch()
+            (r32 / 'model-q8_0.meta.json').write_text('{}', encoding='utf-8')
+            (r32 / 'orphan.gguf').touch()
+            found = commands.models(d)
+            basenames = [commands.model_label(p) for p in found]
+            self.assertEqual(basenames, [
+                '400M · SFT v2 (run31 · best)',
+                '400M · SFT v2 (run32 · 5k)',
+                '400M · SFT v2 (run32 · best)',
+                '400M · SFT v2 (run32 · last)',
+                '400M · SFT v2 (run32 · Q8)',
+            ])
+            self.assertEqual(commands.resolve_model('1', d), os.path.abspath(str(r31 / 'best.pt')))
+            self.assertEqual(commands.resolve_model('last', d), os.path.abspath(str(r32 / 'last.pt')))
+            self.assertEqual(commands.resolve_model('q8_0', d), os.path.abspath(str(r32 / 'model-q8_0.gguf')))
+            self.assertEqual(commands.resolve_model('5k', d), os.path.abspath(str(r32 / 'snap_5000.pt')))
+            with self.assertRaisesRegex(ValueError, '여러 모델'):
+                commands.resolve_model('32_sft', d)
+
+    def test_query_terms_compress_and_hybrid_relevance_mmap(self):
+        import numpy as np
+        # 조사·구어 질문어 제거 확인
+        self.assertEqual(query_terms('서울에서 부산까지의 거리는 얼마나 돼?'), ['서울', '부산', '거리'])
+        self.assertEqual(query_terms('광합성이 뭐야?'), ['광합', '합성'])
+        self.assertEqual(query_terms('뭐야?'), [])
+
+        # 문장 압축은 질문 관련 문장을 원래 순서로 고른다
+        text = '첫 문장은 무관하다. 광합성은 엽록체에서 일어난다. 둘째도 무관하다. 엽록체는 빛에너지를 쓴다.'
+        comp = compress_passage('광합성이 엽록체에서 일어나?', text, keep=2)
+        self.assertEqual(comp, '광합성은 엽록체에서 일어난다. 엽록체는 빛에너지를 쓴다.')
+
+        # Hybrid: float16 mmap 유지 · depth>N · 빈 문단 안전 · is_relevant RRF 문턱
+        with tempfile.TemporaryDirectory() as d:
+            vecs = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float16)
+            np.save(os.path.join(d, 'vecs.npy'), vecs)
+
+            class FakePS:
+                titles = ['광합성', '빈문서']
+                doc = np.array([0], dtype=np.int32)
+                parent = np.array([0], dtype=np.int32)
+
+                def __getitem__(self, i):
+                    return ('광합성', '광합성은 식물의 엽록체에서 일어난다.')
+
+            class FakeBM:
+                def search(self, terms, k):
+                    return [(0, 28.0)] if '광합' in terms else []
+
+            class FakeSearch:
+                bm = FakeBM()
+                ps = FakePS()
+
+                def title_matches(self, q):
+                    return [0] if '광합성' in q else []
+
+            class FakeEnc:
+                def encode(self, texts, query):
+                    return np.array([[1.0, 0.0]], dtype=np.float32) if '광합성' in texts[0] else np.array([[0.1, 0.1]], dtype=np.float32)
+
+            hy = retrieve.Hybrid(FakeSearch(), encoder=FakeEnc(), vecs=d, depth=100)
+            self.assertEqual(hy.vecs.dtype, np.float16, 'float16 mmap을 float32로 복사하지 않는다')
+            hits = hy('광합성이 뭐야?', k=2)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0][0], '광합성')
+            self.assertLess(hits[0][2], 1.0, 'RRF 점수는 1 미만이다')
+            self.assertTrue(hy.is_relevant(hits, 25.0))
+
+            # Session에서도 Hybrid.is_relevant와 rag_compress, search_assist off가 정상 동작한다
+            lm = ScriptedLM('forced', [([ord('답')], 1003)], block=256)
+            sess = Session(lm, hy)
+            sess.gen['n'] = 12
+            sess.rag_compress = 1
+            events = list(sess.step('광합성이 뭐야?'))
+            tool = next(e for e in events if e[0] == 'tool')
+            self.assertEqual(tool[1], 'search')
+            self.assertEqual(tool[3][0][0], '광합성')
+
+            # chitchat(낮은 cosine, BM25 0)은 is_relevant=False
+            low_hits = hy('심심해', k=2)
+            self.assertFalse(hy.is_relevant(low_hits, 25.0))
+            hy.close()
+
+    def test_overview_lead_paragraph_and_primary_title_beat_homonym(self):
+        import numpy as np
+        self.assertTrue(is_overview_query('이재명은 누구야?', '이재명'))
+        self.assertTrue(is_overview_query('도날드 트럼프는 누구야?', '도널드 트럼프'))
+        self.assertTrue(is_overview_query('광합성이 뭐야?', '광합성'))
+        self.assertFalse(is_overview_query('지미 카터는 언제 태어났어?', '지미 카터'))
+        self.assertLess(homonym_penalty('이재명은 누구야?', '이재명 (1948년)'), 1.0)
+        self.assertEqual(homonym_penalty('1948년생 이재명은 누구야?', '이재명 (1948년)'), 1.0)
+
+        with tempfile.TemporaryDirectory() as d:
+            vecs = np.array([[0.9, 0.0], [0.85, 0.0]], dtype=np.float16)
+            np.save(os.path.join(d, 'vecs.npy'), vecs)
+
+            class FakePS:
+                titles = ['이재명 (1948년)', '이재명']
+                doc = np.array([0, 1, 1], dtype=np.int32)
+                parent = np.array([0, 1, 2], dtype=np.int32)
+                rows = [
+                    ('이재명 (1948년)', '이재명(1948년)은 기업인이다.'),
+                    ('이재명', '이재명은 대한민국의 제21대 대통령이다.'),
+                    ('이재명', '저서 목록: 이재명, 이재명, 이재명'),
+                ]
+
+                def __getitem__(self, i):
+                    return self.rows[i]
+
+            class FakeBM:
+                def search(self, terms, k):
+                    # BM25가 동명이인(0)과 저서목록 문단(2)을 더 높게 치는 상황
+                    return [(0, 35.0), (2, 30.0), (1, 15.0)]
+
+            class FakeSearch:
+                bm = FakeBM()
+                ps = FakePS()
+
+                def title_matches(self, q):
+                    return [1] if '이재명' in q else []
+
+            class FakeEnc:
+                def encode(self, texts, query):
+                    return np.array([[1.0, 0.0]], dtype=np.float32)
+
+            hy = retrieve.Hybrid(FakeSearch(), encoder=FakeEnc(), vecs=d, depth=10)
+            hits = hy('이재명은 누구야?', k=2)
+            self.assertEqual(hits[0][0], '이재명', '괄호 없는 대표 문서가 동명이인을 이긴다')
+            self.assertIn('제21대 대통령', hits[0][1], '개요 질문은 저서 목록 대신 첫 문단을 반환한다')
+            hy.close()
 
 
 if __name__ == '__main__':

@@ -13,7 +13,7 @@ import os
 import re
 
 import _paths                                    # noqa: F401
-from bm25 import BM25, terms_of
+from bm25 import BM25, query_terms, terms_of
 from index import Passages, top_passages
 
 # ── calc ─────────────────────────────────────────────────────────────
@@ -127,19 +127,126 @@ def clock():
 
 
 # ── search ───────────────────────────────────────────────────────────
+_SENT = re.compile(r'(?<=[.!?。])\s+|\n+')
+_OVERVIEW_CUE = re.compile(
+    r'누구|뭐(?:야|예요|에요|지|죠|냐|\?|$)|무엇|설명|정의|뜻|의미|개념|(?:이|)란(?:\s|\?|$)'
+    r'|어떤\s*(?:사람|인물|곳|것|개념|나라|도시|동물|식물|현상|이론)'
+)
+_PAREN_QUAL = re.compile(r'\(([^)]+)\)\s*$')
+
+
+def is_overview_query(q, title=''):
+    """'누구야/뭐야/설명해줘' 같은 개요 질문이거나 질문 핵심어가 제목과 거의 같으면 True."""
+    qt = set(query_terms(q))
+    tt = set(terms_of(None, title)) if title else set()
+    extra = qt - tt
+    if not extra and qt:
+        return True
+    if _OVERVIEW_CUE.search(q):
+        # 제목에 있는 낱말(또는 '도날드/도널드' 같은 표기 변형) 외 구체적 속성어가 거의 없으면 개요 질문
+        return len(extra) <= 2
+    return False
+
+
+def homonym_penalty(q, title):
+    """질문에 괄호 속 구분어('1948년'·'드라마' 등)가 없으면 동명이인·매체 문서 점수를 낮춘다."""
+    m = _PAREN_QUAL.search(title or '')
+    if not m:
+        return 1.0
+    qual = m.group(1)
+    q_norm = re.sub(r'\s+', '', q).lower()
+    for tok in re.findall(r'[가-힣]{2,}|[a-zA-Z]{2,}|\d{3,}', qual):
+        if tok.lower() in q_norm:
+            return 1.0
+    return 0.72
+
+
+def compress_passage(q, passage, keep=3):
+    """질문과 겹치는 핵심 2-gram 수로 문장을 골라 원래 순서로 잇는다 (학습 없는 추출 압축)."""
+    if not keep or keep <= 0:
+        return passage
+    sents = [s.strip() for s in _SENT.split(passage) if s.strip()]
+    if len(sents) <= keep:
+        return passage
+    qt = set(query_terms(q))
+    if not qt:
+        return ' '.join(sents[:keep])
+    top = sorted(range(len(sents)), key=lambda i: (-len(qt & set(terms_of(None, sents[i]))), i))[:keep]
+    return ' '.join(sents[i] for i in sorted(top))
+
+
 class Search:
     def __init__(self, d=None):
         d = d or _paths.config()['index_dir']
         if not os.path.exists(os.path.join(d, 'bm25_terms.json')):
             raise FileNotFoundError('색인이 없다: {} (harness/src/index.py로 만든다)'.format(d))
+        self.index_dir = d
         self.bm, self.ps = BM25.load(d), Passages(d)
+        self._title_to_doc = {}
+        for di, title in enumerate(self.ps.titles):
+            key = re.sub(r'\s+', '', title).lower()
+            if len(key) >= 2 and key not in self._title_to_doc:
+                self._title_to_doc[key] = di
+
+    def close(self):
+        self.ps.close()
+
+    def title_matches(self, q):
+        """질문 안에 정확히 등장하는 위키 제목의 문서 번호 목록 (긴 제목·괄호 없는 대표 문서 우선)."""
+        words = [w for w in re.findall(r'[가-힣]+|[a-zA-Z]+|\d+', q)]
+        cands = []
+        for i in range(len(words)):
+            acc = ''
+            for j in range(i, min(i + 4, len(words))):
+                acc += words[j]
+                for form in (acc, re.sub(r'(?:에서|까지|부터|으로|은|는|이|가|을|를|의|와|과|에|로|도|만)$', '', acc)):
+                    key = form.lower()
+                    if len(key) >= 2 and key in self._title_to_doc:
+                        di = self._title_to_doc[key]
+                        primary = 0 if '(' in self.ps.titles[di] else 1
+                        cands.append((len(key), primary, di))
+        seen, out = set(), []
+        for _, _, di in sorted(cands, key=lambda x: (-x[0], -x[1])):
+            if di not in seen:
+                seen.add(di)
+                out.append(di)
+        return out
+
+    def doc_first_passage(self, d):
+        import numpy as np
+        lo, hi = np.searchsorted(self.ps.doc, [d, d + 1])
+        return int(lo) if lo < hi else None
 
     def __call__(self, q, k=3):
         """[(title, text, score)] 상위 k."""
-        out = []
-        for p, s in top_passages(self.bm, self.ps, terms_of(None, q), k):   # 300자 조각으로 찾고 문단을 준다
+        terms = query_terms(q)
+        raw = top_passages(self.bm, self.ps, terms, max(k * 4, 12))
+        if not raw:
+            return []
+        exact = set(self.title_matches(q)[:2])
+        scored = []
+        for p, s in raw:
+            d = int(self.ps.doc[p])
+            title = self.ps.titles[d]
+            adj = s * homonym_penalty(q, title)
+            if d in exact and '(' not in title:
+                adj *= 1.45
+            scored.append((adj, p, d, s))
+        scored.sort(key=lambda item: -item[0])
+        out, seen_docs = [], set()
+        for _, p, d, s in scored:
+            if d in seen_docs:
+                continue
+            seen_docs.add(d)
+            title = self.ps.titles[d]
+            if is_overview_query(q, title):
+                lead = self.doc_first_passage(d)
+                if lead is not None:
+                    p = lead
             t, x = self.ps[p]
             out.append((t, x, s))
+            if len(out) == k:
+                break
         return out
 
 

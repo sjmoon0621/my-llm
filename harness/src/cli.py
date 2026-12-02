@@ -6,7 +6,9 @@
 `/`로 시작하는 줄은 모델에 보내지 않고 하네스가 처리한다. /help
 """
 import argparse
+import json
 import os
+import sqlite3
 import sys
 
 import _paths                                    # noqa: F401
@@ -19,6 +21,20 @@ import commands
 
 DEFAULT_CKPT = os.path.join(_paths.ROOT, 'runs/24_260913_sft-rag_22M/best.pt')
 DIM, RST, BOLD = '\033[2m', '\033[0m', '\033[1m'
+
+
+def _saved_setting(db_path, key):
+    if not os.path.exists(db_path):
+        return None
+    try:
+        db = sqlite3.connect('file:{}?mode=ro'.format(db_path), uri=True)
+        try:
+            row = db.execute('SELECT value_json FROM settings WHERE key=?', (key,)).fetchone()
+            return json.loads(row[0]) if row else None
+        finally:
+            db.close()
+    except Exception:
+        return None
 
 
 def show_tool(name, arg, result):
@@ -55,17 +71,47 @@ def stream(sess, msg, lm):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--ckpt', default=DEFAULT_CKPT)
+    ap.add_argument('--ckpt', default=None, help='체크포인트 경로 · 번호 · 이름 일부 (생략하면 기본/최신 모델)')
     ap.add_argument('--device', default='cpu', choices=['cpu', 'mps'])
+    ap.add_argument('--retriever', default='hybrid', choices=['hybrid', 'bm25'], help='검색기 (기본 hybrid, 없으면 bm25)')
     ap.add_argument('--no-search', action='store_true')
     a = ap.parse_args()
-    lm = LM(a.ckpt, a.device)
-    search = None if a.no_search else Search()
     cfg = _paths.config()
+    models_dir = _saved_setting(cfg['db_path'], 'models_dir') or cfg['models_dir']
+    index_dir = _saved_setting(cfg['db_path'], 'index_dir') or cfg['index_dir']
+    if a.ckpt:
+        ckpt = commands.resolve_model(a.ckpt, models_dir)
+    else:
+        saved = _saved_setting(cfg['db_path'], 'default_ckpt')
+        if saved and os.path.isfile(os.path.abspath(os.path.expanduser(str(saved)))):
+            ckpt = os.path.abspath(os.path.expanduser(str(saved)))
+        else:
+            ckpt = (commands.models(models_dir) or [DEFAULT_CKPT])[-1]
+    lm = LM(ckpt, a.device)
+    search, retriever_name = None, 'off'
+    if not a.no_search:
+        search = Search(index_dir)
+        retriever_name = 'bm25'
+        if a.retriever == 'hybrid':
+            try:
+                import retrieve
+                if retrieve.hybrid_available(search):
+                    search = retrieve.Hybrid(search)
+                    retriever_name = 'hybrid'
+            except Exception:
+                pass
     os.makedirs(os.path.dirname(cfg['db_path']), exist_ok=True)
     sess = Session(lm, search, router=build_router(cfg), organizer=Organizer(cfg['db_path']))
-    print(lm.info())
-    print(DIM + '도구: ' + ' · '.join(k for k, v in sess.tools.items() if v) + ' (모드 {}) · /help'.format(sess.mode) + RST)
+    sess.rag_min = float(_saved_setting(cfg['db_path'], 'rag_min') or 20.0)
+    sess.rag_k = int(_saved_setting(cfg['db_path'], 'rag_k') or 2)
+    saved_comp = _saved_setting(cfg['db_path'], 'rag_compress')
+    sess.rag_compress = 3 if saved_comp is None else int(saved_comp)
+    saved_assist = _saved_setting(cfg['db_path'], 'search_assist')
+    if isinstance(saved_assist, bool):
+        sess.search_assist = saved_assist
+    print(commands.model_label(ckpt) + '  (' + lm.info() + ')')
+    print(DIM + '도구: ' + ' · '.join(k for k, v in sess.tools.items() if v)
+          + ' (모드 {} · 검색 {}) · /help'.format(sess.mode, retriever_name) + RST)
     while True:
         try:
             line = input('\n> ').strip()
@@ -75,7 +121,7 @@ def main():
             continue
         if line.startswith('/'):
             try:
-                lm, msg = commands.apply(line, sess, lm)
+                lm, msg = commands.apply(line, sess, lm, models_dir=models_dir)
             except EOFError:
                 break
             except Exception as e:

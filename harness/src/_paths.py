@@ -31,7 +31,9 @@ def config():
             cfg = json.load(open(p, encoding='utf-8'))
         except ValueError:
             pass
-    dev_models, dev_index = os.path.join(ROOT, 'runs'), os.path.join(HDATA, 'wiki_ko')
+    dev_models = os.path.join(ROOT, 'runs')
+    full_index = os.path.join(HDATA, 'wiki_ko_20261001')
+    dev_index = full_index if os.path.exists(os.path.join(full_index, 'bm25_terms.json')) else os.path.join(HDATA, 'wiki_ko')
     use_dev = not FROZEN and 'MY_LLM_HARNESS_HOME' not in os.environ and os.path.isdir(dev_models)
     return dict(models_dir=cfg.get('models_dir') or (dev_models if use_dev else os.path.join(SUPPORT, 'models')),
                 index_dir=cfg.get('index_dir') or (dev_index if use_dev else os.path.join(SUPPORT, 'index')),
