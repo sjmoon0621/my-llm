@@ -31,7 +31,7 @@ import numpy as np
 import torch
 
 import _paths                                    # noqa: F401
-from bm25 import query_terms
+from bm25 import query_terms, terms_of
 from index import top_passages
 from tools import homonym_penalty, is_overview_query
 
@@ -195,8 +195,12 @@ class Hybrid:
         if callable(matcher):
             for rank, d in enumerate(matcher(q)[:2]):
                 title = self.ps.titles[d]
-                if '(' not in title and (d in sc or is_overview_query(q, title)):
-                    sc[d] += (1.6 if rank == 0 else 0.8) / (RRF_K + 1)
+                if '(' in title:
+                    continue
+                overview = is_overview_query(q, title)
+                if d in sc or overview:
+                    w = (1.6 if overview else 0.5) * (1.0 if rank == 0 else 0.5)
+                    sc[d] += w / (RRF_K + 1)
         return sorted(sc, key=lambda d: -sc[d]), best, qv, sc
 
     def best_passage(self, d, q, best):
@@ -204,12 +208,29 @@ class Hybrid:
         if not ps:
             return None
         title = self.ps.titles[d]
-        if is_overview_query(q, title):
+        if is_overview_query(q, title) or len(ps) == 1:
             return ps[0]
-        if d in best:
-            return best[d]
-        qb = set(query_terms(q)) or bigrams(q)
-        return max(ps, key=lambda p: (len(qb & bigrams(self.ps[p][1])), -p))
+        qt = set(query_terms(q))
+        tt = set(terms_of(None, title))
+        # 문서 제목은 모든 조각에 반복되므로 제목에 없는 질문 핵심어(단어 + 2-gram)로 문단을 고른다.
+        extra_w = [w for w in qt if w not in tt]
+        extra_bg = set()
+        for w in extra_w:
+            extra_bg.update(terms_of(None, w))
+        if not extra_bg:
+            return best.get(d, ps[0])
+        bm_top = best.get(d)
+        best_p, best_sc = ps[0], -1.0
+        for idx, p in enumerate(ps):
+            txt = self.ps[p][1]
+            pt = set(terms_of(None, txt))
+            overlap = len(extra_bg & pt)
+            w_bonus = sum(1.5 for w in extra_w if len(w) >= 2 and w in txt)
+            bm_bonus = 0.4 if p == bm_top else 0.0
+            sc = overlap + w_bonus + bm_bonus - 0.01 * idx
+            if sc > best_sc:
+                best_sc, best_p = sc, p
+        return best_p
 
     def is_relevant(self, hits, rag_min):
         if not hits:

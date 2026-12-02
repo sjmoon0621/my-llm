@@ -789,6 +789,89 @@ class HarnessTests(unittest.TestCase):
             finally:
                 retrieve.EMB_CANDIDATES = orig
 
+    def test_resolve_followup_query_rewrites_anaphora_and_avoids_new_subjects(self):
+        from tools import resolve_followup_query
+        recs = [dict(user='도널드 트럼프는 누구야?', assistant='미국 대통령입니다.',
+                     tool=dict(name='search', arg='도널드 트럼프는 누구야?',
+                               result=[('도널드 트럼프 (정치인)', '미국 정치인이다.', 0.8)]))]
+        self.assertEqual(resolve_followup_query('그 사람은 언제 태어났어?', recs), '도널드 트럼프 언제 태어났어?')
+        self.assertEqual(resolve_followup_query('그의 고향은 어디야?', recs), '도널드 트럼프 고향은 어디야?')
+        self.assertEqual(resolve_followup_query('그럼 언제 태어났어?', recs), '도널드 트럼프 언제 태어났어?')
+        self.assertEqual(resolve_followup_query('배우자가 누구야?', recs), '도널드 트럼프 배우자가 누구야?')
+        # 새 주어가 있거나 이미 주제어가 들어있거나 비검색 질의는 그대로 유지
+        self.assertEqual(resolve_followup_query('그런데 세종대왕은 누구야?', recs), '그런데 세종대왕은 누구야?')
+        self.assertEqual(resolve_followup_query('조 바이든은 몇 살이야?', recs), '조 바이든은 몇 살이야?')
+        self.assertEqual(resolve_followup_query('프랑스의 수도는 어디야?', recs), '프랑스의 수도는 어디야?')
+        self.assertEqual(resolve_followup_query('도널드 트럼프 나이는?', recs), '도널드 트럼프 나이는?')
+        self.assertEqual(resolve_followup_query('고마워', recs), '고마워')
+        self.assertEqual(resolve_followup_query('12 * 34', recs), '12 * 34')
+
+        place_recs = [dict(user='서울은 어떤 도시야?', assistant='대한민국의 수도입니다.',
+                           tool=dict(name='search', arg='서울', result=[('서울특별시', '수도다.', 0.85)]))]
+        self.assertEqual(resolve_followup_query('거기 인구가 몇 명이야?', place_recs), '서울특별시 인구가 몇 명이야?')
+        self.assertEqual(resolve_followup_query('면적은 얼마나 돼?', place_recs), '서울특별시 면적은 얼마나 돼?')
+
+    def test_session_multiturn_followup_rewrites_search_query(self):
+        seen_queries = []
+
+        def fake_search(q, k=1):
+            seen_queries.append(q)
+            if '도널드 트럼프' in q:
+                return [('도널드 트럼프', '1946년 6월 14일 뉴욕에서 태어났다.', 45.0)]
+            return []
+
+        lm = ScriptedLM('auto', [
+            ([ord('응')], 1003),  # Turn 1: probe 안 부름 → search-assist 발동
+            ([ord('답')], 1003),  # Turn 1: 검색 후 답변
+            ([ord('응')], 1003),  # Turn 2: probe 안 부름 → search-assist 발동(후속 질의 보완)
+            ([ord('답')], 1003),  # Turn 2: 검색 후 답변
+        ], block=512)
+        sess = Session(lm, search=fake_search)
+        sess.keep_turns = 4
+        sess.rag_min = 10.0
+        list(sess.step('도널드 트럼프는 누구야?'))
+        list(sess.step('그럼 언제 태어났어?'))
+        self.assertEqual(seen_queries, ['도널드 트럼프는 누구야?', '도널드 트럼프 언제 태어났어?'])
+        self.assertEqual(sess.last['arg'], '도널드 트럼프 언제 태어났어?')
+
+    def test_hybrid_best_passage_picks_detail_paragraph_by_non_title_terms(self):
+        import numpy as np
+        import retrieve
+        with tempfile.TemporaryDirectory() as d:
+            np.save(os.path.join(d, 'vecs.npy'), np.array([[1.0, 0.0]], dtype=np.float16))
+
+            class FakePS:
+                titles = ['콘스탄티노스 미초타키스']
+                doc = np.array([0, 0, 0], dtype=np.int32)
+                rows = [
+                    ('콘스탄티노스 미초타키스', '콘스탄티노스 미초타키스는 그리스의 정치인이다. 총리를 지냈다.'),
+                    ('콘스탄티노스 미초타키스', '그는 군사 정권 시절 프랑스 파리로 망명하여 민주화 운동을 벌였다.'),
+                    ('콘스탄티노스 미초타키스', '2017년 아테네에서 별세했다.'),
+                ]
+
+                def __getitem__(self, i):
+                    return self.rows[i]
+
+            class FakeBM:
+                pass
+
+            class FakeSearch:
+                bm = FakeBM()
+                ps = FakePS()
+
+            class FakeEnc:
+                def encode(self, texts, query):
+                    return np.array([[1.0, 0.0]], dtype=np.float32)
+
+            hy = retrieve.Hybrid(FakeSearch(), encoder=FakeEnc(), vecs=d, depth=10)
+            # BM25가 짧은 첫 문단(0)을 최고점으로 골랐더라도, 비개요 질문의 핵심어('망명')가 있는 문단(1)을 선택해야 한다.
+            p = hy.best_passage(0, '콘스탄티노스 미초타키스는 어디로 망명했어?', {0: 0})
+            self.assertEqual(p, 1)
+            # 반면 개요 질문은 여전히 첫 문단(0)을 선택한다.
+            p_ov = hy.best_passage(0, '콘스탄티노스 미초타키스는 누구야?', {0: 1})
+            self.assertEqual(p_ov, 0)
+            hy.close()
+
 
 if __name__ == '__main__':
     unittest.main()
