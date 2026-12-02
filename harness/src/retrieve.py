@@ -1,4 +1,4 @@
-"""검색기 교체판 — BM25(지금 앱) · 혼합(BM25 + 75M 임베딩, RRF) · 혼합 + 문단 재정렬.
+"""검색기 교체판 — BM25(지금 앱) · 혼합(BM25 + 400M/75M 임베딩, RRF) · 혼합 + 문단 재정렬.
 
     import retrieve
     hy = retrieve.Hybrid(Search())               # [(title, text, score)] — Search와 같은 모양
@@ -9,16 +9,17 @@
 ────────────────────────────────────────────────────────────────
 혼합 (Hybrid)
 ────────────────────────────────────────────────────────────────
-문서 순위 둘을 RRF(Σ 1/(60+순위))로 섞는다. eval_hybrid75.py(notes/32 §5, 67만 편 R@1 52.1%)와 같은 규칙:
+문서 순위 둘을 RRF(Σ 1/(60+순위))로 섞는다. eval_hybrid75.py(67만 편 전량 400M+BM25 R@1 65.2% · R@20 92.4%)와 같은 규칙:
   BM25 순위  = 300자 조각 검색 결과를 문서로 올려 처음 등장 순 (깊이 100)
-  임베딩 순위 = 75M 임베딩(stubC) 질문 벡터 · 문서 벡터(data/wikisum/c75, 요약/원문 앞부분 256토큰) 내적 (깊이 100)
+  임베딩 순위 = 400M 임베딩(35_embed_400M_pilot/best.pt, data/wikisum/e400 · 없으면 75M stubC/c75 자동 폴백)
+               질문 벡터 · 문서 벡터(요약/원문 앞부분 256토큰) 내적 (깊이 100)
 문서를 고른 뒤 넘길 문단: BM25가 그 문서에서 찾은 문단이 있으면 그 최고 점수 문단, 없으면(임베딩으로만 찾은 문서)
 그 문서 문단 중 질문과 글자 2-gram이 가장 많이 겹치는 문단. 벡터 행 i = 색인 문서 번호 i (둘 다 위키 jsonl 순서).
 
 ────────────────────────────────────────────────────────────────
 재정렬 (Rerank) — 1차안
 ────────────────────────────────────────────────────────────────
-혼합 상위 n_docs개 문서에서 문서당 후보 문단 최대 per_doc개를 모아, 같은 75M 임베딩으로 질문·문단을 인코딩해
+혼합 상위 n_docs개 문서에서 문서당 후보 문단 최대 per_doc개를 모아, 같은 임베딩 모델로 질문·문단을 인코딩해
 코사인 순으로 다시 줄 세운다. 학습이 필요 없는 bi-encoder 재정렬이다. 임베딩은 문서(요약) 단위로 학습돼서
 문단 단위 비교에는 맞지 않을 수 있다 — 교차 인코더 리랭커를 따로 학습할지는 이 결과를 보고 정한다.
 """
@@ -39,18 +40,19 @@ DEPTH = 100
 DENSE_MIN = 0.67
 DENSE_BM25_FLOOR = 0.62
 DOT_CHUNK = 65536
-EMB_CKPT = 'runs/embed_75M_stubC/last.pt'
-EMB_VECS = 'data/wikisum/c75'
+EMB_CKPT = 'runs/35_embed_400M_pilot/best.pt'
+EMB_VECS = 'data/wikisum/e400'
+EMB_CANDIDATES = (
+    ('400M', EMB_CKPT, EMB_VECS),
+    ('75M', 'runs/embed_75M_stubC/last.pt', 'data/wikisum/c75'),
+)
 
 
 def _resolve_asset(path):
     return path if os.path.isabs(path) else os.path.join(_paths.ROOT, path)
 
 
-def hybrid_available(search, ckpt=EMB_CKPT, vecs=EMB_VECS):
-    """현재 색인과 짝이 맞는 임베딩 체크포인트·문서 벡터가 로컬에 있는지 확인한다."""
-    if search is None:
-        return False
+def _valid_pair(search, ckpt, vecs):
     ckpt_path = _resolve_asset(ckpt)
     vecs_path = os.path.join(_resolve_asset(vecs), 'vecs.npy')
     if not (os.path.isfile(ckpt_path) and os.path.isfile(vecs_path)):
@@ -62,13 +64,31 @@ def hybrid_available(search, ckpt=EMB_CKPT, vecs=EMB_VECS):
         return False
 
 
+def resolve_hybrid_assets(search, ckpt=None, vecs=None):
+    """현재 색인과 짝이 맞는 임베딩 (label, ckpt, vecs)를 고른다. 기본은 400M 우선, 없으면 75M 폴백."""
+    if search is None:
+        return None
+    if ckpt is not None or vecs is not None:
+        c, v = ckpt or EMB_CKPT, vecs or EMB_VECS
+        return ('custom', c, v) if _valid_pair(search, c, v) else None
+    for label, c, v in EMB_CANDIDATES:
+        if _valid_pair(search, c, v):
+            return (label, c, v)
+    return None
+
+
+def hybrid_available(search, ckpt=None, vecs=None):
+    """현재 색인과 짝이 맞는 임베딩 체크포인트·문서 벡터가 로컬에 있는지 확인한다."""
+    return resolve_hybrid_assets(search, ckpt=ckpt, vecs=vecs) is not None
+
+
 def bigrams(s):
     s = re.sub(r'\s+', '', s)
     return {s[i:i + 2] for i in range(len(s) - 1)}
 
 
 class Encoder:
-    """75M 임베딩 질문·문단 인코더 (train_embed.load_base + eval_embed75.encode_ours와 같은 규칙)."""
+    """GPTv2 임베딩 질문·문단 인코더 (train_embed.load_base + eval_embed75.encode_ours와 같은 규칙)."""
     def __init__(self, ckpt=EMB_CKPT, device='cpu'):
         import sys
         src_dir = os.path.join(_paths.ROOT, 'src')
@@ -86,20 +106,29 @@ class Encoder:
     @torch.no_grad()
     def encode(self, texts, query):
         prefix, n = (self.qp, self.ql) if query else (self.dp, self.dl)
-        idx, mask = self._batch_ids(self.tok, texts, prefix, n, self.dev)
+        # CPU/CUDA에서는 동적 패딩으로 짧은 질문 지연 단축 (인과 마스크 + 패딩 제외 평균이라 동일 벡터).
+        dyn = self.dev != 'mps'
+        idx, mask = self._batch_ids(self.tok, texts, prefix, n, self.dev, dyn_pad=dyn)
         return self._embed(self.model, idx, mask).float().cpu().numpy()
 
 
 class Hybrid:
-    def __init__(self, search, encoder=None, vecs=EMB_VECS, depth=DEPTH, dense_min=DENSE_MIN):
+    def __init__(self, search, encoder=None, vecs=None, depth=DEPTH, dense_min=DENSE_MIN):
         self.search, self.depth, self.dense_min = search, depth, dense_min
         self.bm, self.ps = search.bm, search.ps
-        self.enc = encoder or Encoder()
+        self.emb_label = 'custom'
+        ckpt_sel = EMB_CKPT
+        if encoder is None and vecs is None:
+            picked = resolve_hybrid_assets(search)
+            if picked is not None:
+                self.emb_label, ckpt_sel, vecs = picked
+        vecs = vecs or EMB_VECS
+        self.enc = encoder or Encoder(ckpt=ckpt_sel)
         vecs_path = os.path.join(_resolve_asset(vecs), 'vecs.npy')
         v = np.load(vecs_path, mmap_mode='r')
         if len(v) != len(self.ps.titles):
             raise ValueError('문서 벡터 {}개 ≠ 색인 문서 {}개'.format(len(v), len(self.ps.titles)))
-        # float16 mmap을 그대로 유지하고 질의 시 청크 내적한다 (RAM ~1.4GB 복사 방지).
+        # float16 mmap을 그대로 유지하고 질의 시 청크 내적한다 (RAM 복사 방지).
         self.vecs = v
         self._last_bm25 = 0.0
         self._last_cos = 0.0

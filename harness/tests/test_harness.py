@@ -754,6 +754,41 @@ class HarnessTests(unittest.TestCase):
             lg_branch_fresh = lm._step(st5, prefix[:5] + [40, 41])
         self.assertLess((lg_branch - lg_branch_fresh).abs().max().item(), 1e-4)
 
+    def test_resolve_hybrid_assets_prefers_400m_and_falls_back_to_75m(self):
+        import numpy as np
+        import retrieve
+        with tempfile.TemporaryDirectory() as d:
+            ck400 = os.path.join(d, 'b400.pt')
+            ck75 = os.path.join(d, 'b75.pt')
+            v400, v75 = os.path.join(d, 'e400'), os.path.join(d, 'c75')
+            os.makedirs(v400)
+            os.makedirs(v75)
+            open(ck400, 'wb').write(b'x')
+            open(ck75, 'wb').write(b'x')
+            np.save(os.path.join(v400, 'vecs.npy'), np.zeros((3, 1024), dtype=np.float16))
+            np.save(os.path.join(v75, 'vecs.npy'), np.zeros((3, 512), dtype=np.float16))
+
+            class FakePS:
+                titles = ['a', 'b', 'c']
+
+            class FakeSearch:
+                ps = FakePS()
+
+            orig = retrieve.EMB_CANDIDATES
+            try:
+                retrieve.EMB_CANDIDATES = (('400M', ck400, v400), ('75M', ck75, v75))
+                picked = retrieve.resolve_hybrid_assets(FakeSearch())
+                self.assertEqual(picked, ('400M', ck400, v400))
+                self.assertTrue(retrieve.hybrid_available(FakeSearch()))
+
+                # 400M 자산이 없으면 75M으로 자동 폴백
+                os.remove(ck400)
+                picked2 = retrieve.resolve_hybrid_assets(FakeSearch())
+                self.assertEqual(picked2, ('75M', ck75, v75))
+                self.assertTrue(retrieve.hybrid_available(FakeSearch()))
+            finally:
+                retrieve.EMB_CANDIDATES = orig
+
 
 if __name__ == '__main__':
     unittest.main()
