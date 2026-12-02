@@ -1,4 +1,4 @@
-"""75M GPTv2 기반 교차 인코더(Cross-Encoder) 리랭커 학습 (notes/44).
+"""75M GPTv2 기반 교차 인코더(Cross-Encoder) 리랭커 학습 (notes/45).
 
     .venv/bin/python -u src/train_rerank.py --init runs/25_colab_71m/best.pt --data-dir data/rerank75_smoke --run _smoke_rr --epochs 1 --batch-size 4
     python -m torch.distributed.run --standalone --nproc_per_node 2 -- src/train_rerank.py \

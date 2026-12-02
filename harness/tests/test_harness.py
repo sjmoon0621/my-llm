@@ -872,6 +872,74 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(p_ov, 0)
             hy.close()
 
+    def test_cross_rerank_fusion_dedup_and_fallback(self):
+        import numpy as np
+        import retrieve
+
+        class FakePassages:
+            def __init__(self):
+                self.titles = ['문서A', '문서B']
+                self.doc = np.array([0, 0, 1], dtype=np.int32)
+                self._items = [
+                    ('문서A', '문서A 개요 문단이다.'),
+                    ('문서A', '문서A의 설립 연도는 1995년이다.'),
+                    ('문서B', '문서B의 설립 연도는 2001년이다.'),
+                ]
+
+            def __getitem__(self, i):
+                return self._items[i]
+
+        class FakeHybrid:
+            def __init__(self):
+                self.ps = FakePassages()
+                self.closed = False
+
+            def doc_passages(self, d):
+                return [0, 1] if d == 0 else [2]
+
+            def ranked(self, q):
+                # 문서A(0)가 RRF 1등(0.032), 문서B(1)가 2등(0.016 -> rrf_norm=0.5)
+                return [0, 1], {0: 0, 1: 2}, np.zeros(4), {0: 0.032, 1: 0.016}
+
+            def is_relevant(self, hits, rag_min):
+                return bool(hits) and rag_min <= 20.0
+
+            def close(self):
+                self.closed = True
+
+        hy = FakeHybrid()
+        # 같은 문서A 안에서 문단1(1995년)이 문단0(개요)보다 리랭커 점수 우세,
+        # 문서B는 리랭커 점수가 +1.0 높지만 rrf_weight=4.0*(1.0-0.5)=+2.0 prior 덕분에 문서A 유지!
+        def fake_scorer(q, pairs):
+            out = []
+            for t, x in pairs:
+                if '1995년' in x:
+                    out.append(2.0)
+                elif t == '문서B':
+                    out.append(3.0)
+                else:
+                    out.append(0.5)
+            return out
+
+        rr = retrieve.CrossRerank(hy, n_docs=2, per_doc=2, rrf_weight=4.0, scorer=fake_scorer)
+        hits = rr('문서A 설립 연도는?', k=2)
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(hits[0][0], '문서A')
+        self.assertIn('1995년', hits[0][1])
+        self.assertEqual(hits[1][0], '문서B')
+        self.assertTrue(rr.is_relevant(hits, 20.0))
+        self.assertFalse(rr.is_relevant(hits, 25.0))
+
+        # 리랭커가 압도적(+5.0)으로 확신하면 문서B가 역전 가능
+        rr2 = retrieve.CrossRerank(
+            hy, n_docs=2, per_doc=2, rrf_weight=4.0,
+            scorer=lambda q, pairs: [7.0 if t == '문서B' else 1.0 for t, _ in pairs],
+        )
+        hits2 = rr2('문서B 질문', k=2)
+        self.assertEqual(hits2[0][0], '문서B')
+        rr.close()
+        self.assertTrue(hy.closed)
+
 
 if __name__ == '__main__':
     unittest.main()

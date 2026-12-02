@@ -16,12 +16,14 @@
   | kobest_hellaswag | 한 | 이어질 문장 4지  | acc_norm      | 25% |
   | kobest_sentineg  | 한 | 긍정/부정        | acc, macro_f1 | 50% |
   | kobest_wic       | 한 | 같은 뜻 예/아니오 | acc, macro_f1 | 50% |
+  | haerae_* (6종)   | 한 | 한국 지식·어휘 5지 | acc, acc_norm | 20% |
   | arc_easy         | 영 | 과학 4지         | acc_norm      | 25% |
   | hellaswag        | 영 | 이어질 문장 4지  | acc_norm      | 25% |
   acc는 선택지 로그확률 합, acc_norm은 선택지 바이트 길이로 나눈 값으로 고른다 (lm-eval 규약).
+  모든 과제에 다중 클래스 macro_f1(acc 기준)과 macro_f1_norm(acc_norm 기준)을 함께 남긴다.
 
 결과 json의 items에 문항별 정답 여부(0/1)를 남긴다. 편집 전후를 같은 문항끼리 짝지어 비교(McNemar)할 수 있다.
-데이터는 data/bench_pub/ (HF skt/kobest_v1 test, allenai/ai2_arc ARC-Easy test, Rowan/hellaswag validation).
+데이터는 data/bench_pub/ (HF skt/kobest_v1 test, HAERAE-HUB/HAE_RAE_BENCH test, allenai/ai2_arc ARC-Easy test, Rowan/hellaswag validation).
 """
 import argparse
 import json
@@ -88,24 +90,36 @@ def load_task(name):
             ctx = d['ctx_a'] + ' ' + d['ctx_b'].capitalize()
             out.append((_hs_clean(d['activity_label'] + ': ' + ctx), [' ' + _hs_clean(e) for e in d['endings']],
                         int(d['label'])))
+    elif name.startswith('haerae_'):
+        # lm-evaluation-harness _default_haerae_yaml 규약: doc_to_text=query, target_delimiter=" ", choices=(A)..(E)
+        opts = ['(A)', '(B)', '(C)', '(D)', '(E)']
+        for d in _jsonl(name + '.jsonl'):
+            ans = d['answer'].strip()
+            out.append((d['query'], [' ' + o for o in opts], opts.index(ans)))
     else:
         raise ValueError(name)
     return out
 
 
-TASKS = ['kobest_boolq', 'kobest_copa', 'kobest_hellaswag', 'kobest_sentineg', 'kobest_wic', 'arc_easy', 'hellaswag']
+HAERAE_TASKS = [
+    'haerae_general_knowledge', 'haerae_history', 'haerae_loan_words',
+    'haerae_rare_words', 'haerae_standard_nomenclature', 'haerae_reading_comprehension',
+]
+TASKS = ['kobest_boolq', 'kobest_copa', 'kobest_hellaswag', 'kobest_sentineg', 'kobest_wic',
+         'arc_easy', 'hellaswag'] + HAERAE_TASKS
 MAIN = {'kobest_hellaswag': 'acc_norm', 'arc_easy': 'acc_norm', 'hellaswag': 'acc_norm'}
-BINARY = {'kobest_boolq', 'kobest_sentineg', 'kobest_wic'}
 
 
-def macro_f1(pred, gold):
+def macro_f1(pred, gold, n_cls=None):
+    if n_cls is None:
+        n_cls = max(max(pred, default=0), max(gold, default=0)) + 1
     f = []
-    for c in (0, 1):
+    for c in range(n_cls):
         tp = sum(p == c and g == c for p, g in zip(pred, gold))
         fp = sum(p == c and g != c for p, g in zip(pred, gold))
         fn = sum(p != c and g == c for p, g in zip(pred, gold))
         f.append(0.0 if tp == 0 else 2 * tp / (2 * tp + fp + fn))
-    return sum(f) / 2
+    return sum(f) / n_cls
 
 
 def main():
@@ -115,6 +129,7 @@ def main():
     ap.add_argument('--tasks', default=','.join(TASKS))
     ap.add_argument('--limit', type=int, default=0, help='과제마다 고정 시드로 섞은 앞 N문항만 (0=전부)')
     ap.add_argument('--device', default='cpu')
+    ap.add_argument('--fp16', action='store_true', help='MPS/CUDA에서 반정밀도(fp16) 추론 가속')
     ap.add_argument('--max-len', type=int, default=1024, help='문맥이 길면 왼쪽을 자른다')
     ap.add_argument('--chat', action='store_true',
                     help='SFT 채팅 형식: <|user|> 문맥 <|assistant|> 선택지 (형식 차이로 인한 하락분을 가르기 위함)')
@@ -126,6 +141,8 @@ def main():
     model = GPTv2(ck['cfg'], drop=0.0)
     model.load_state_dict(ck['model'])
     model = model.to(a.device).eval()
+    if a.fp16 and a.device != 'cpu':
+        model = model.half()
     del ck['model']
     sp = ck.get('special') or {}
     if a.chat and not {'user', 'assistant'} <= set(sp):
@@ -154,33 +171,38 @@ def main():
             res.append((lp[i, pos, tgt].sum().item(), len(choices[i].encode('utf-8'))))
         return res
 
-    out = {'ckpt': a.ckpt, 'iter': ck.get('iter'), 'limit': a.limit, 'chat': a.chat, 'tasks': {}}
+    out = {'ckpt': a.ckpt, 'iter': ck.get('iter'), 'limit': a.limit, 'chat': a.chat, 'fp16': a.fp16, 'tasks': {}}
     t0 = time.time()
     for name in a.tasks.split(','):
         docs = load_task(name)
         random.Random(0).shuffle(docs)
         if a.limit:
             docs = docs[:a.limit]
-        acc, accn, pred, gold = [], [], [], []
+        acc, accn, pred, predn, gold = [], [], [], [], []
+        n_cls = len(docs[0][1])
         for k, (ctx, choices, g) in enumerate(docs):
             r = score(ctx, choices)
             p = max(range(len(r)), key=lambda i: r[i][0])
             pn = max(range(len(r)), key=lambda i: r[i][0] / r[i][1])
-            acc.append(int(p == g)); accn.append(int(pn == g)); pred.append(p); gold.append(g)
+            acc.append(int(p == g)); accn.append(int(pn == g))
+            pred.append(p); predn.append(pn); gold.append(g)
+            if a.device == 'mps' and (k + 1) % 200 == 0:
+                torch.mps.empty_cache()
         m = MAIN.get(name, 'acc')
         n = len(docs)
         res = {'n': n, 'acc': round(sum(acc) / n, 4), 'acc_norm': round(sum(accn) / n, 4), 'main': m,
-               'chance': round(1 / len(docs[0][1]), 4)}
+               'chance': round(1 / n_cls, 4)}
         main_v = res[m]
         res['stderr'] = round((main_v * (1 - main_v) / n) ** 0.5, 4)
-        if name in BINARY:
-            res['macro_f1'] = round(macro_f1(pred, gold), 4)
+        res['macro_f1'] = round(macro_f1(pred, gold, n_cls), 4)
+        res['macro_f1_norm'] = round(macro_f1(predn, gold, n_cls), 4)
         res['items'] = accn if m == 'acc_norm' else acc
         out['tasks'][name] = res
-        print('BENCH {} · {} {:.1%} ±{:.1%} (찍기 {:.0%}) · n={} · {:.0f}분'.format(
-            name, m, main_v, res['stderr'], res['chance'], n, (time.time() - t0) / 60), flush=True)
+        print('BENCH {} · {} {:.1%} ±{:.1%} · f1 {:.3f} (찍기 {:.0%}) · n={} · {:.1f}분'.format(
+            name, m, main_v, res['stderr'], res['macro_f1'], res['chance'], n, (time.time() - t0) / 60), flush=True)
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     json.dump(out, open(a.out, 'w', encoding='utf-8'), ensure_ascii=False)
-    print('BENCH_DONE {:.0f}분'.format((time.time() - t0) / 60), flush=True)
+    print('BENCH_DONE {:.1f}분'.format((time.time() - t0) / 60), flush=True)
 
 
 if __name__ == '__main__':

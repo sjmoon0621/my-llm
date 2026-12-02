@@ -1,4 +1,4 @@
-"""75M 교차 인코더(Cross-Encoder) 리랭커 학습·검증 데이터 생성 (notes/44).
+"""75M 교차 인코더(Cross-Encoder) 리랭커 학습·검증 데이터 생성 (notes/45).
 
     .venv/bin/python -u src/make_rerank_data.py --limit 100 --out data/rerank75_smoke   # 10초 시범
     .venv/bin/python -u src/make_rerank_data.py                                         # 전량 ~15,000그룹
