@@ -37,6 +37,8 @@
 │                  │ 단답·반복 · BPE v6 토큰 ≤ 3,072 (build() 와 같은 시퀀스 길이)              │
 └──────────────────┴────────────────────────────────────────────────────────────────────────┘
 
+10차 보강: 첫 턴이 질문 없는 진술이거나 반응·접속어(저도·아직은·…겠죠)로 시작하면 그 턴을 자르고, 지문 문장 중 한글 없는 영어 문장(소제목 잔재)은
+      건너뛰며, 답변 끝의 짧은 감탄 문장(정말 멋지네요!)은 떼어 낸다.
 origin: 참가자 ID가 G로 시작(GA/GC/GE)하면 LLM 합성(synth), 아니면 인간 작성(human).
 선택: 009·010·011 에 균등 상한을 두고(--max-rag 15,000 / 3), 데이터셋마다 human 을 먼저 전부 넣은 뒤
       남는 자리만 깨끗한 synth 를 seed 로 무작위 선택한다. 통과 수가 모자라면 채우지 않는다(10,000 미만이면 경고).
@@ -139,11 +141,11 @@ REQUEST = re.compile(r"주세요|줄래|주실|해줘|주겠|부탁|알려|찾�
 DEPEND_START = re.compile(
     r"^(그렇군요|그렇구나|그렇네요?|그렇죠|그렇다면|그렇지만|그렇게|그래요|그래서|그래|그럼|그러면|그러니까|그러나|그런데|그나저나|그리고|근데|하지만"
     r"|또|맞습니다|맞아요|맞아|맞네요|그렇습니다|좋습니다|좋아요|물론이죠|그러게|아하|아|오호|오|와|헉|역시|정말요|진짜요|신기하네요|신기하다|흥미롭네요|흥미롭다|알겠습니다|알겠어요|알겠네요|알았어요|알았습니다|이해가 (?:되네요|됩니다|돼요)|이해했어요|이해했습니다|이번은|이번에는|이번엔"
-    r"|생각해보니|처음 ?들어(봐요|봤어요|보네요|봅니다)|나중에[^.?!]{0,20}(빌게|바랄게|볼게|할게)요?|아뇨|아니요|아니에요|아닙니다|그러시군요|그러셨군요|그러세요|그러십니까|그렇습니까|고마워요|고마워|고맙습니다|고맙|감사합니다|감사해요|감사|네|예|응|음|어|저번에는?|지난번|예전에)(?![가-힣])")
+    r"|생각해보니|저도|나도|저두|저 역시|나 역시|저는 그렇게|아직은|또한|처음 ?들어(봐요|봤어요|보네요|봅니다)|나중에[^.?!]{0,20}(빌게|바랄게|볼게|할게)요?|아뇨|아니요|아니에요|아닙니다|그러시군요|그러셨군요|그러세요|그러십니까|그렇습니까|고마워요|고마워|고맙습니다|고맙|감사합니다|감사해요|감사|네|예|응|음|어|저번에는?|지난번|예전에)(?![가-힣])")
 DEPEND_REF = re.compile(
     r"(이|그|저)\s?(존재|동물|인물|사람|분|카메라|역|표준|학교|대학교?|게임|작품|분야|기술|사건|영화|책|곡|노래|나라|도시|지역|회사|기업|단체|제품|식물|곤충|새|물고기|섬|산|강|호수"
     r"|건물|절|탑|언어|이론|법칙|개념|현상|방법|시스템|프로그램|사이트|앱|제도|법|규정|병|질병|약|음식|요리|장소|시기|시대|때|점|부분|내용|이야기|주제|문제|것|건|게|거)"
-    r"|그것|그게|그건|그걸|이것|이게|이건|이걸|아까|방금|앞서|위에서|말한|말씀하신|언급한|그 사람|그분|그때|거기|저번에|지난번|(전|예전)에 (말|물어|얘기|이야기)|(고마워요?|감사합니다|고맙습니다|감사해요)\s?[.!~]*\s?(그나저나|그럼|그러면|그런데|근데|그리고)|^(정보|설명|답변|도움)\s?(고마워|감사|고맙)|이번에도|^[^.?!]{1,25}(구나|군요|네요|로군)[.!~]\s")
+    r"|그것|그게|그건|그걸|이것|이게|이건|이걸|아까|방금|앞서|위에서|말한|말씀하신|언급한|그 사람|그분|그때|거기|저번에|지난번|(전|예전)에 (말|물어|얘기|이야기)|(고마워요?|감사합니다|고맙습니다|감사해요)\s?[.!~]*\s?(그나저나|그럼|그러면|그런데|근데|그리고)|^(정보|설명|답변|도움)\s?(고마워|감사|고맙)|이번에도|^[^.?!]{1,25}(구나|군요|네요|로군|겠죠|겠네요|겠군요|겠어요)[.!~]\s")
 # 번역체·로봇 끝인사·이전 세션 언급
 HARD_TRANSL = re.compile(r"여정|통찰|세계로|문은 항상|함께하게 되어|추가적인 토론|위해 여기 있|아무래도 좋|당신|급한 약속|이용 부탁|토론과 발견|무한하니|끝이 없는|저의 기쁨|제 기쁨|항상 기쁨")
 SOFT_CLOSER = re.compile(
@@ -307,6 +309,25 @@ def direct_answer(t):
 
 def depends(q):
     return bool(DEPEND_START.search(q) or DEPEND_REF.search(q))
+
+
+def no_question_lead(t):
+    """검색 없는 일반 턴이 질문·요청 없이 진술만 하는가: 보이지 않는 앞 질문에 대한 대답일 가능성이 커서 세션의 첫 턴으로는 맥락이 모자란다."""
+    return not t["tool"] and not ASK.search(t["q"])
+
+
+REACTION_TAIL = re.compile(
+    r"((정말|너무|참|아주|매우|진짜)\s?[^.!?]{0,14}(대단|멋지|놀라|흥미|신기|훌륭|좋|재미|인상)[가-힣]{0,6}(네요|군요|죠|겠어요)"
+    r"|(멋지|대단하|놀랍|흥미롭|신기하|훌륭하|재미있|인상적이)(네요|군요|죠|겠어요))[.!~ ]*$")
+
+
+def strip_reaction(a):
+    """답변 끝의 짧은 감탄·맞장구 문장(정말 멋지네요!)을 떼어 낸다. 그 앞에 내용 문장이 남을 때만."""
+    ss = re.split(r"(?<=[.?!])\s+", a.strip())
+    n = len(ss)
+    while len(ss) > 1 and len(ss[-1]) <= 40 and REACTION_TAIL.search(ss[-1]):
+        ss.pop()
+    return a if len(ss) == n else " ".join(ss)
 
 
 def shingles(t, n=4):
@@ -506,7 +527,7 @@ def unesc(s):
 
 def clean_doc_sentence(s):
     """문서 문장 정리: 백과사전 라벨(정의 :·요약 :)·소제목(# 개설)·위키 교차 참조·한자·아랍·키릴 병기·깨진 괄호·각주·꺾쇠를 걷어낸다.
-    내부 URL(/Article/)·코드 조각·남은 '#'·URL 이 있거나 그래도 잡음이 남으면 None."""
+    내부 URL(/Article/)·코드 조각·남은 '#'·URL·한글 없는 영어 문장(Positions held 같은 소제목 잔재)이 있거나 그래도 잡음이 남으면 None."""
     s = unesc(norm(s))
     s = re.sub(r"(?:정의|요약)\s?:\s?", "", s)
     s = HEADING_RX.sub("", s)
@@ -515,7 +536,7 @@ def clean_doc_sentence(s):
     s = CORNER.sub("", BRACKET.sub("", s))
     s = norm(s)
     if (len(s) < 5 or UNUSABLE_DOC.search(s) or FOREIGN.search(s) or MASK.search(s) or SLANG.search(s) or IDENTITY.search(s)
-            or BROKEN_PAREN.search(s) or re.search(r"[\[\]]", s) or s.count("(") != s.count(")") or s.count("＜") != s.count("＞")):
+            or BROKEN_PAREN.search(s) or (not re.search(r"[가-힣]", s) and re.search(r"[A-Za-z]{3,}", s)) or re.search(r"[\[\]]", s) or s.count("(") != s.count(")") or s.count("＜") != s.count("＞")):
         return None
     return s
 
@@ -729,10 +750,14 @@ def judge_rag(rec, cx, tok):
         tl = turns[j]["tool"]                            # 검색 전 잡담이 2턴 이상 쌓였는데 검색 대상과 겹치는 말이 없으면(주제 점프) 검색 턴부터 시작한다
         if tl.get("title") and not (keyset(tl["title"] + " " + (tl.get("query") or "")) & keyset(" ".join(x["q"] + " " + x["a"] for x in turns[start:j]))):
             start = j                                    # 잘라서 세션이 성립할 때만 자른다(아니면 그대로 둔다)
+    while start < len(turns) and (depends(turns[start]["q"]) or no_question_lead(turns[start])) and len(turns) - start > MIN_TURNS:
+        start += 1                                       # 주제 점프를 못 했다면: 질문 없는 진술 턴·그 뒤 맥락 의존 턴도 자른다(점프 판정 뒤에 둬야 잡담 턴 수가 줄지 않는다)
     info["trim"] = start
-    if len(turns) - start < MIN_TURNS or depends(turns[start]["q"]):
+    if len(turns) - start < MIN_TURNS or depends(turns[start]["q"]) or no_question_lead(turns[start]):
         return fail("short_after_trim")
     kept = [dict(t) for t in turns[start:start + MAX_TURNS]]
+    for t in kept:
+        t["a"] = strip_reaction(t["a"])
     info["cut_tail"] = len(turns) - start > MAX_TURNS
     w = scan(kept, lambda t: meta_why(t, rec))
     if w:
@@ -943,6 +968,9 @@ DEFECTS = [
     ("⑥ 평가셋 질문 일치", "0건"),
     ("⑥ 평가셋 문서 제목 일치", "3건"),
     ("① 창 밖 회상: '아까 X에 대해 알려준…'인데 X 가 창의 앞 턴에 없음 · 앞 대화에 없는 인물(동생분…)·지문에 없는 영문 약어를 끌어옴", "-"),
+    ("① 첫 턴이 검색 없는 진술(질문·요청 없음): 보이지 않는 앞 질문에 대한 대답으로 시작", "-"),
+    ("③ result 속 한글 없는 영어 문장(Positions held 같은 소제목 잔재)", "-"),
+    ("④ 답변 끝 감탄·맞장구 군더더기(정말 멋지네요! 등)", "-"),
 ]
 
 
@@ -994,6 +1022,9 @@ def defect_scan(rows, ev):
         w = leak_why([{"q": t["q"], "tool": {"title": re.match(r"《([^》]+)》", t["result"]).group(1), "result": t["result"]} if "call" in t else None} for t in T], ev)
         c[9] += w == "question"
         c[10] += w in ("title", "csat")
+        c[12] += "call" not in t0 and not ASK.search(t0["q"])
+        c[13] += any(re.search(r"[A-Za-z]{3,}\s+[A-Za-z]{2,}", s) and not re.search(r"[가-힣]", s) for x in res for s in re.split(r"(?<=[.?!])\s", re.sub(r"\([^()]*\)", "", re.sub(r"^《[^》]+》\s", "", x))) if s.strip())
+        c[14] += any(strip_reaction(t["a"]) != t["a"] for t in T)
     return [(label, prev, c[i], 100 * c[i] / max(1, len(rows))) for i, (label, prev) in enumerate(DEFECTS)]
 
 
