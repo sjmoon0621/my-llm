@@ -24,6 +24,7 @@ COMMANDS = [
     ('hist', '<n>', '모델에 넣는 이전 턴 수 (run24는 0 권장)'),
     ('ctx', '', '마지막 턴의 문맥 사용량 · 실제 프롬프트'),
     ('temp', '<t>', '샘플링 온도'),
+    ('minp', '<p>', 'min-p 확률 필터 (0=끔, 권장 0.05~0.1)'),
     ('n', '<n>', '최대 생성 토큰'),
     ('rep', '<r>', '반복 페널티 (생성 토큰만)'),
     ('model', '<ckpt>', '체크포인트 교체'),
@@ -49,7 +50,7 @@ HELP = """/help              이 도움말
 /system [지침|off] system 프롬프트 설정 (현재 {system_summary})
 /hist <n>          모델에 넣는 이전 턴 수 (현재 {keep_turns}; run24는 단일 턴 학습이라 0 권장)
 /ctx               마지막 턴의 문맥 사용량과 실제로 모델에 들어간 user 턴
-/temp <t> /n <n> /rep <r>   샘플링 (현재 temp {temp} · n {n} · rep {rep})
+/temp <t> /minp <p> /n <n> /rep <r>   샘플링 (현재 temp {temp} · min_p {min_p} · n {n} · rep {rep})
 /model <ckpt>      체크포인트 교체 (/models 로 목록)
 /quit"""
 
@@ -72,7 +73,7 @@ def _ggufs(pattern):
 
 
 def _model_sort_key(path):
-    """폴더(런) 순 → 같은 폴더에서는 snap(숫자순)→best→last→final 뒤에 .gguf(기본 선택 우선)."""
+    """폴더(런) 순 → 같은 폴더에서는 snap(숫자순)→best/rN_best→last→final 뒤에 .gguf(기본 선택 우선)."""
     parent = os.path.basename(os.path.dirname(path))
     base = os.path.basename(path)
     low = base.lower()
@@ -84,6 +85,9 @@ def _model_sort_key(path):
         rank = (2, 0, low)
     elif low == 'best.pt':
         rank = (1, 0, low)
+    elif _ROUND_BEST.match(os.path.splitext(low)[0]):
+        m = _ROUND_BEST.match(os.path.splitext(low)[0])
+        rank = (1, int(m.group(1)), low)
     else:
         m = _STEP_SNAP.match(os.path.splitext(base)[0])
         rank = (0, int(m.group(1)), low) if m else (0, 0, low)
@@ -91,12 +95,13 @@ def _model_sort_key(path):
 
 
 def models(models_dir=None):
-    """models_dir 안의 체크포인트(.pt · .gguf). 개발 runs에서만 기존 SFT 폴더 필터를 유지한다."""
+    """models_dir 안의 체크포인트(.pt · .gguf). 개발 runs에서만 SFT·RL 폴더 필터를 유지한다."""
     d = models_dir or _paths.config()['models_dir']
     nested = sorted(glob.glob(os.path.join(d, '*/*.pt')) + _ggufs(os.path.join(d, '*/*.gguf')),
                     key=_model_sort_key)
     dev_runs = not _paths.FROZEN and os.path.realpath(d) == os.path.realpath(os.path.join(_paths.ROOT, 'runs'))
-    out = [p for p in nested if not dev_runs or 'sft' in os.path.basename(os.path.dirname(p)).lower()]
+    out = [p for p in nested if not dev_runs or any(
+        k in os.path.basename(os.path.dirname(p)).lower() for k in ('sft', 'rlvr', 'rlaif'))]
     out += sorted(glob.glob(os.path.join(d, '*.pt')) + _ggufs(os.path.join(d, '*.gguf')),
                   key=lambda p: (1 if p.endswith('.gguf') else 0, os.path.basename(p)))
     return out
@@ -105,8 +110,10 @@ def models(models_dir=None):
 _RUN_DIR = re.compile(r'^(\d+)_(?:(\d{6})_)?(.+)$')
 _SIZE_TOK = re.compile(r'(?:^|[_-])(\d+(?:\.\d+)?[mMbB])(?=$|[_-])')
 _STEP_SNAP = re.compile(r'^snap_(\d+)$', re.IGNORECASE)
+_ROUND_BEST = re.compile(r'^r(\d+)_best$', re.IGNORECASE)
 _ALPHA_TOK = re.compile(r'^alpha(\d{3})$', re.IGNORECASE)
 _GGUF_STEP = re.compile(r'(?:^|[_-])s(\d+)(?=$|[_-])', re.IGNORECASE)
+_GGUF_ROUND = re.compile(r'(?:^|[_-])r(\d+)(?=$|[_-])', re.IGNORECASE)
 _GGUF_QUANT = re.compile(r'(?:^|[_-])(q\d(?:_[0kK](?:_[mslMSL])?)?|f16|bf16|f32)(?=$|[_-])', re.IGNORECASE)
 
 
@@ -128,6 +135,9 @@ def _variant_label(base):
         return 'last'
     if low == 'final.pt':
         return 'final'
+    m = _ROUND_BEST.match(stem)
+    if m:
+        return 'R{} best'.format(int(m.group(1)))
     m = _STEP_SNAP.match(stem)
     if m:
         return _fmt_step(m.group(1))
@@ -141,8 +151,11 @@ def _variant_label(base):
     if ext.lower() == '.gguf':
         parts = []
         ms = _GGUF_STEP.search(stem)
+        mr = _GGUF_ROUND.search(stem)
         if ms:
             parts.append(_fmt_step(ms.group(1)))
+        elif mr:
+            parts.append('R{}'.format(int(mr.group(1))))
         mq = _GGUF_QUANT.search(stem)
         if mq:
             q = mq.group(1).upper()
@@ -162,6 +175,9 @@ def _clean_run_desc(raw):
         (r'\bastra\s+edit\s+v4\b', 'v4 가중치 편집'),
         (r'\bastra\s+interp\b', '가중치 보간'),
         (r'\bsft\b', 'SFT'),
+        (r'\brlvr\b', 'RLVR'),
+        (r'\bgrpo\b', 'GRPO'),
+        (r'\brlaif\b', 'RLAIF'),
         (r'\brag\b', 'RAG'),
     ]
     for pat, rep in replacements:
@@ -328,16 +344,18 @@ def apply(line, sess, lm, conversation_id=None, models_dir=None):
     if cmd == 'hist' and args:
         if len(args) != 1: raise ValueError('사용법: /hist <n>')
         sess.keep_turns = _integer(args[0], '이력 턴 수', 0, 100); return lm, '이력 {}턴'.format(sess.keep_turns)
-    if cmd in ('temp', 'n', 'rep') and args:
+    if cmd in ('temp', 'minp', 'n', 'rep') and args:
         if len(args) != 1: raise ValueError('사용법: /{} <값>'.format(cmd))
         if cmd == 'n':
             g[cmd] = _integer(args[0], '생성 토큰', 1, lm.block - 2)
         elif cmd == 'temp':
             g[cmd] = _finite(args[0], 'temperature', 0.05, 5.0)
+        elif cmd == 'minp':
+            g['min_p'] = _finite(args[0], 'min_p', 0.0, 1.0)
         else:
             g[cmd] = _finite(args[0], '반복 페널티', 1.0, 5.0)
         return lm, str(g)
-    if cmd in ('rag', 'k', 'compress', 'hist', 'temp', 'n', 'rep'):
+    if cmd in ('rag', 'k', 'compress', 'hist', 'temp', 'minp', 'n', 'rep'):
         raise ValueError('/{} 값이 필요하다'.format(cmd))
     if cmd == 'ctx':
         return lm, ctx(sess, lm, conversation_id)

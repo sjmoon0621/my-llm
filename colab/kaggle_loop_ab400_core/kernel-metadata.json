@@ -1,0 +1,25 @@
+{
+ "id": "sjmoon0621/loop-ab-400m-core",
+ "title": "loop-ab-400m-core",
+ "code_file": "loop-ab-400m-core.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": true,
+ "keywords": [
+  "gpu"
+ ],
+ "dataset_sources": [
+  "sjmoon0621/sft-v2-400m",
+  "sjmoon0621/sft-v3-data",
+  "sjmoon0621/run28-decay-p1"
+ ],
+ "kernel_sources": [
+  "sjmoon0621/loop-ab-400m-4k"
+ ],
+ "competition_sources": [],
+ "model_sources": [],
+ "machine_shape": "NvidiaTeslaT4"
+}

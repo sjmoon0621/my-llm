@@ -1,6 +1,6 @@
 """하네스 CLI — 터미널 대화.   (하네스 앱 1단계: CLI → 로컬 웹 UI → dmg)
 
-    .venv/bin/python harness/src/cli.py                                  # run24 (22M RAG SFT)
+    .venv/bin/python harness/src/cli.py                                  # RLAIF R2 Q8_0 GGUF (최종 기본 모델)
     .venv/bin/python harness/src/cli.py --ckpt runs/XX/best.pt --device mps
 
 `/`로 시작하는 줄은 모델에 보내지 않고 하네스가 처리한다. /help
@@ -19,7 +19,7 @@ from organizer import Organizer
 from tools import Search
 import commands
 
-DEFAULT_CKPT = os.path.join(_paths.ROOT, 'runs/24_260913_sft-rag_22M/best.pt')
+DEFAULT_CKPT = os.path.join(_paths.ROOT, 'runs/42_rlaif_400m/sj-400m-rlaif-r2-q8_0.gguf')
 DIM, RST, BOLD = '\033[2m', '\033[0m', '\033[1m'
 
 
@@ -107,6 +107,12 @@ def main():
     saved_assist = _saved_setting(cfg['db_path'], 'search_assist')
     if isinstance(saved_assist, bool):
         sess.search_assist = saved_assist
+    saved_temp = _saved_setting(cfg['db_path'], 'temp')
+    if isinstance(saved_temp, (int, float)):
+        sess.gen['temp'] = float(saved_temp)
+    saved_minp = _saved_setting(cfg['db_path'], 'min_p')
+    if isinstance(saved_minp, (int, float)):
+        sess.gen['min_p'] = float(saved_minp)
     saved_sys = _saved_setting(cfg['db_path'], 'system_prompt')
     if isinstance(saved_sys, str) and saved_sys.strip():
         sess.system_prompt = saved_sys.strip()

@@ -1,0 +1,20 @@
+{
+ "id": "sjmoon0621/cpt-400m-tpu-3way",
+ "title": "cpt-400m-tpu-3way",
+ "code_file": "cpt-400m-tpu-3way.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": false,
+ "enable_tpu": true,
+ "enable_internet": true,
+ "machine_shape": "TpuV5E8",
+ "dataset_sources": [
+  "sjmoon0621/sft-v2-400m",
+  "sjmoon0621/my-llm-v6",
+  "sjmoon0621/run28-decay-p1"
+ ],
+ "kernel_sources": [],
+ "competition_sources": [],
+ "model_sources": []
+}

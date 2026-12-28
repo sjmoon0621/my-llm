@@ -111,7 +111,88 @@ def turns_of(p):
     return [(p['question'], p['answer'])]
 
 
-def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None, special=None, tool_mode='auto'):
+def _encode_think_ans(think_s, ans_s, tok, eot, special, think_mode='off'):
+    """답변 구간을 인코딩한다.
+
+    think_mode='off' (기본):  a [eot]
+    think_mode='adaptive':
+      - think가 있으면:   <|think|> \n think \n <|end|> \n answer <|endoftext|>
+      - think가 비어있으면: <|think|> <|end|> answer <|endoftext|>  (Auto Thinking OFF)
+    """
+    if think_mode == 'adaptive' and special and 'think' in special and 'end' in special:
+        tid, eid = special['think'], special['end']
+        th = (think_s or '').strip()
+        if th:
+            seq = [tid] + tok.encode('\n' + th + '\n') + [eid] + tok.encode('\n' + ans_s) + [eot]
+        else:
+            seq = [tid, eid] + tok.encode(ans_s) + [eot]
+        return seq, list(seq)
+    a = tok.encode(ans_s)
+    return a + [eot], a + [eot]
+
+
+def _encode_tool_turn(q_s, call_s, res_s, a_s, tok, uid, aid, eot, special, tool_mode, think_s='', think_mode='off'):
+    """도구 1턴을 (token_ids, loss_targets)로 인코딩한다.
+
+        <|user|> q <|assistant|> <|tool|> name ␣args <|end|> <|result|> result <|end|> [<|think|>...<|end|>] a <|endoftext|>
+
+      loss          auto            forced (도식: 분류기가 고르고 하네스가 써 넣는다)
+      <|tool|>name  O (도구 선택)    X (하네스가 씀)
+      ␣args <|end|> O               calc만 O (Sub Model 역할: 말로 쓴 식 → 12*34), 나머지 X
+      결과 구간     X               X   ← 하네스가 넣는 구간. loss를 걸면 결과를 지어내는 법을 배운다
+      답(+think)    O               O
+
+    이름과 인자를 **따로** 인코딩한다: 하네스가 [tool]+encode(name)까지 넣고 모델이 이어 쓰는
+    경계가 훈련과 추론에서 같은 토큰 경계가 되도록 (harness/TOOL_FORMAT.md).
+    """
+    t = special
+    name, _, arg = call_s.partition(' ')
+    q, res = tok.encode(q_s), tok.encode(res_s)
+    nm = tok.encode(name)
+    ar = (tok.encode(' ' + arg) if arg else []) + [t['end']]
+    a_ids, a_tgt = _encode_think_ans(think_s, a_s, tok, eot, special, think_mode)
+    turn_ids = [uid] + q + [aid] + [t['tool']] + nm + ar + [t['result']] + res + [t['end']] + a_ids
+    head = [t['tool']] + nm if tool_mode == 'auto' else [IGNORE] * (1 + len(nm))
+    args = ar if (tool_mode == 'auto' or name == 'calc') else [IGNORE] * len(ar)
+    turn_tgt = ([IGNORE] * (1 + len(q) + 1) + head + args
+                + [IGNORE] * (1 + len(res) + 1) + a_tgt)
+    return turn_ids, turn_tgt
+
+
+def _encode_bridge_steps(q_s, steps, ans_s, tok, uid, aid, eot, special, tool_mode, think_mode='off'):
+    """2단 이상 도구 연결(b3_bridge: search→search, search→calc)을 인코딩한다."""
+    t = special
+    q = tok.encode(q_s)
+    ids = [uid] + q + [aid]
+    tgt = [IGNORE] * len(ids)
+    last_had_think = False
+    for st in steps:
+        call_s = (st.get('call') or '').strip()
+        res_s = str(st.get('result') or '')
+        name, _, arg = call_s.partition(' ')
+        nm = tok.encode(name)
+        ar = (tok.encode(' ' + arg) if arg else []) + [t['end']]
+        res = tok.encode(res_s)
+        head = [t['tool']] + nm if tool_mode == 'auto' else [IGNORE] * (1 + len(nm))
+        args = ar if (tool_mode == 'auto' or name == 'calc') else [IGNORE] * len(ar)
+        ids += [t['tool']] + nm + ar + [t['result']] + res + [t['end']]
+        tgt += head + args + [IGNORE] * (1 + len(res) + 1)
+        th = (st.get('think') or '').strip()
+        if think_mode == 'adaptive' and 'think' in t and 'end' in t and th:
+            th_seq = [t['think']] + tok.encode('\n' + th + '\n') + [t['end']]
+            ids += th_seq
+            tgt += list(th_seq)
+            last_had_think = True
+        else:
+            last_had_think = False
+    final_a = tok.encode(('\n' if last_had_think else '') + ans_s) + [eot]
+    ids += final_a
+    tgt += list(final_a)
+    return ids, tgt
+
+
+def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None, special=None,
+          tool_mode='auto', think_mode='off'):
     """(x, y) 배열을 만든다. y의 마스킹된 자리는 IGNORE.
 
     다중 턴은 턴을 이어붙이고 **답변마다 따로** 마스크를 잡는다:
@@ -122,9 +203,12 @@ def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None, special=N
 
     질문을 무시하는 이유는 단일 턴과 같다 — 질문을 생성하는 법이 아니라
     **답하는 법**을 배워야 한다. 2턴째 질문도 마찬가지로 무시한다.
+    `turns` 안에 `{q, call, result, a}` 턴이 섞여 있어도 `_encode_tool_turn`으로
+    일반 턴과 한 대화 안에서 혼합 인코딩한다.
     """
     X, Y, skipped = [], [], 0
-    n_multi = n_tool = n_sys = n_sys_drop = 0
+    n_multi = n_tool = n_bridge = n_sys = n_sys_drop = n_th_on = n_th_off = 0
+    use_adapt = (think_mode == 'adaptive' and special and 'think' in special and 'end' in special)
     for p in pairs:
         ids, tgt = [], []
         # system 지시(11-16 정제본 v2): [<|system|>] 지시문을 맨 앞에 붙이고 loss는 무시(질문과 같은 이유).
@@ -137,36 +221,70 @@ def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None, special=N
                 n_sys += 1
             else:
                 n_sys_drop += 1
-        if p.get('kind') == 'tool':
-            # <|user|> q <|assistant|> <|tool|> name ␣args <|end|> <|result|> result <|end|> a <|endoftext|>
-            #
-            #   loss          auto            forced (도식: 분류기가 고르고 하네스가 써 넣는다)
-            #   <|tool|>name  O (도구 선택)    X (하네스가 씀)
-            #   ␣args <|end|> O               calc만 O (Sub Model 역할: 말로 쓴 식 → 12*34), 나머지 X
-            #   결과 구간     X               X   ← 하네스가 넣는 구간. loss를 걸면 결과를 지어내는 법을 배운다
-            #   답            O               O
-            #
-            # 이름과 인자를 **따로** 인코딩한다: 하네스가 [tool]+encode(name)까지 넣고 모델이 이어 쓰는
-            # 경계가 훈련과 추론에서 같은 토큰 경계가 되도록 (harness/TOOL_FORMAT.md).
+        if isinstance(p.get('steps'), list) and p['steps'] and all(isinstance(s, dict) and 'call' in s for s in p['steps']):
+            n_bridge += 1
             n_tool += 1
-            t = special
-            name, _, arg = p['call'].partition(' ')
-            q, res, a = tok.encode(p['q']), tok.encode(p['result']), tok.encode(p['a'])
-            nm = tok.encode(name)
-            ar = (tok.encode(' ' + arg) if arg else []) + [t['end']]
-            ids += [uid] + q + [aid] + [t['tool']] + nm + ar + [t['result']] + res + [t['end']] + a + [eot]
-            head = [t['tool']] + nm if tool_mode == 'auto' else [IGNORE] * (1 + len(nm))
-            args = ar if (tool_mode == 'auto' or name == 'calc') else [IGNORE] * len(ar)
-            tgt += ([IGNORE] * (1 + len(q) + 1) + head + args
-                    + [IGNORE] * (1 + len(res) + 1) + a + [eot])
-        else:
-            ts = turns_of(p)
+            ans_txt = p['a'] if 'a' in p else p['answer']
+            ti, tt = _encode_bridge_steps(p.get('question', p.get('q', '')), p['steps'], ans_txt,
+                                          tok, uid, aid, eot, special, tool_mode, think_mode)
+            ids += ti
+            tgt += tt
+            if use_adapt:
+                if any((s.get('think') or '').strip() for s in p['steps']):
+                    n_th_on += 1
+                else:
+                    n_th_off += 1
+        elif p.get('kind') == 'tool':
+            n_tool += 1
+            ans_txt = p['a'] if 'a' in p else p['answer']
+            th_s = p.get('think', '')
+            ti, tt = _encode_tool_turn(p['q'], p['call'], p['result'], ans_txt,
+                                       tok, uid, aid, eot, special, tool_mode,
+                                       think_s=th_s, think_mode=think_mode)
+            ids += ti
+            tgt += tt
+            if use_adapt:
+                if (th_s or '').strip():
+                    n_th_on += 1
+                else:
+                    n_th_off += 1
+        elif 'turns' in p:
+            ts = p['turns']
+            has_tool = False
+            for t_obj in ts:
+                ans_txt = t_obj['a'] if 'a' in t_obj else t_obj['answer']
+                th_s = t_obj.get('think', '')
+                if 'call' in t_obj:
+                    has_tool = True
+                    ti, tt = _encode_tool_turn(t_obj['q'], t_obj['call'], t_obj['result'], ans_txt,
+                                               tok, uid, aid, eot, special, tool_mode,
+                                               think_s=th_s, think_mode=think_mode)
+                    ids += ti
+                    tgt += tt
+                else:
+                    q = tok.encode(t_obj['q'])
+                    a_ids, a_tgt = _encode_think_ans(th_s, ans_txt, tok, eot, special, think_mode)
+                    ids += [uid] + q + [aid] + a_ids
+                    tgt += [IGNORE] * (1 + len(q) + 1) + a_tgt
+                if use_adapt:
+                    if (th_s or '').strip():
+                        n_th_on += 1
+                    else:
+                        n_th_off += 1
             n_multi += len(ts) > 1
-            for q_s, a_s in ts:
-                q = tok.encode(q_s)
-                a = tok.encode(a_s)
-                ids += [uid] + q + [aid] + a + [eot]
-                tgt += [IGNORE] * (1 + len(q) + 1) + a + [eot]
+            n_tool += int(has_tool)
+        else:
+            q = tok.encode(p['question'])
+            ans_txt = p['answer'] if 'answer' in p else p['a']
+            th_s = p.get('think', '')
+            a_ids, a_tgt = _encode_think_ans(th_s, ans_txt, tok, eot, special, think_mode)
+            ids += [uid] + q + [aid] + a_ids
+            tgt += [IGNORE] * (1 + len(q) + 1) + a_tgt
+            if use_adapt:
+                if (th_s or '').strip():
+                    n_th_on += 1
+                else:
+                    n_th_off += 1
         if len(ids) > block + 1:
             skipped += 1
             continue
@@ -177,8 +295,10 @@ def build(pairs, tok, uid, aid, eot, block, verbose=True, pad_to=None, special=N
         X.append(np.array(x + [eot] * pad, dtype=np.int32))
         Y.append(np.array(y + [IGNORE] * pad, dtype=np.int32))
     if verbose:
-        print("  {:,}개 사용 / {:,}개 제외 (block {} 초과) · 다중 턴 {:,}개 · 도구 {:,}개 · system {:,}개".format(
-            len(X), skipped, block, n_multi, n_tool, n_sys))
+        th_msg = f" · think ON {n_th_on:,} / OFF {n_th_off:,}" if use_adapt else ""
+        br_msg = f" · 브리지 {n_bridge:,}개" if n_bridge else ""
+        print("  {:,}개 사용 / {:,}개 제외 (block {} 초과) · 다중 턴 {:,}개 · 도구 {:,}개{} · system {:,}개{}".format(
+            len(X), skipped, block, n_multi, n_tool, br_msg, n_sys, th_msg))
         if n_sys_drop:
             print("  ⚠️ <|system|> 토큰이 없어 system 지시 {:,}개는 빼고 질문·답만 학습".format(n_sys_drop))
     return (np.stack(X), np.stack(Y)) if pad_to else (X, Y)
@@ -357,11 +477,15 @@ def main():
                    help='미니배치를 이만큼 모아 옵티마이저를 한 번 밟는다. vocab 14,241부터는 '
                         'block 1024에서 배치 12가 OOM이라 6 x 2로 맞춘다 (train_gpt.py와 동일)')
     p.add_argument('--epochs', type=float, default=3.0)
+    p.add_argument('--max-iters', type=int, default=0,
+                   help='0보다 크면 epochs 대신 정확히 이 스텝 수만 학습 (통제 비교용)')
     p.add_argument('--grad-ckpt', action='store_true')
     p.add_argument('--max-minutes', type=float, default=0)
     p.add_argument('--time-check', type=int, default=50, help='이 스텝마다 시간 한도를 확인')
     p.add_argument('--lr', type=float, default=3e-5, help='사전학습의 1/10')
     p.add_argument('--min-lr', type=float, default=3e-6)
+    p.add_argument('--gate-lr', type=float, default=0.0,
+                   help='0보다 크면 loop_gates 전용 최대 학습률(weight_decay=0). UpLoop 0-게이트 개방용 (예: 1e-3)')
     p.add_argument('--warmup', type=int, default=100)
     p.add_argument('--dropout', type=float, default=0.0)
     p.add_argument('--eval-interval', type=int, default=200)
@@ -381,12 +505,16 @@ def main():
     p.add_argument('--replay-batch', type=int, default=1, help='stream: 스텝·GPU당 replay 행 수')
     p.add_argument('--replay-len', type=int, default=1024, help='replay 창 길이 (stream은 512 권장)')
     p.add_argument('--snap-every', type=int, default=0, help='이 스텝마다 fp16 snap_N.pt 저장 (eval-interval의 배수로)')
+    p.add_argument('--save-fp16', action='store_true', help='best.pt/final.pt 가중치를 fp16으로 저장 (Kaggle 용량 절감)')
+    p.add_argument('--no-save-last', action='store_true', help='last.pt(옵티마이저 포함 4~5GB) 저장 생략 (단기 비교용)')
     p.add_argument('--resume', action='store_true')
     p.add_argument('--progress', default='auto',
                    choices=['auto', 'bar', 'plain', 'off'])
     p.add_argument('--tool-mode', default='auto', choices=['auto', 'forced'],
                    help='도구 쌍의 loss 위치. auto = 모델이 도구 선택·호출까지 배움 / forced = 분류기·하네스가 '
                         '고르고 모델은 calc 식 쓰기와 결과 읽기만 (harness-structure.png 도식)')
+    p.add_argument('--think-mode', default='off', choices=['off', 'adaptive'],
+                   help='off = 기존 답변만 학습 / adaptive = <|think|>...<|end|> 또는 빈 <|think|><|end|> 학습 (notes/54)')
     p.add_argument('--device', default='auto', choices=['auto', 'cuda', 'mps', 'cpu'])
     p.add_argument('--amp', default='auto', choices=['auto', 'on', 'off'],
                    help='fp16 autocast + GradScaler. auto = CUDA에서만 (train_gpt.py와 동일)')
@@ -469,9 +597,18 @@ def main():
     for key, t in (('system', '<|system|>'), ('think', '<|think|>')):   # v6 예약분. 체크포인트에 id만 기록
         if t in tok.stoi:
             special[key] = tok.stoi[t]
-    has_tool_data = any(json.loads(l).get('kind') == 'tool'
+    def _row_has_tool(obj):
+        if obj.get('kind') == 'tool':
+            return True
+        if isinstance(obj.get('steps'), list) and any(isinstance(s, dict) and 'call' in s for s in obj['steps']):
+            return True
+        if 'turns' in obj and any(isinstance(t_o, dict) and 'call' in t_o for t_o in obj['turns']):
+            return True
+        return False
+
+    has_tool_data = any(_row_has_tool(json.loads(l))
                         for path in a.data for l in open(path, encoding='utf-8') if l.strip())
-    if has_tool_data:
+    if has_tool_data or a.think_mode == 'adaptive':
         sp = ck.get('special') or {}
         if 'tool' in sp:
             special.update(tool=sp['tool'], result=sp['result'], end=sp['end'])
@@ -546,9 +683,11 @@ def main():
     if world > 1:
         train_pairs = train_pairs[rank::world]          # GPU마다 서로 다른 1/N
     Xtr, Ytr = build(train_pairs, tok, uid, aid, tok.eot_id, a.block_size,
-                     pad_to=None if a.bucket else a.block_size, special=special, tool_mode=a.tool_mode)
+                     pad_to=None if a.bucket else a.block_size, special=special,
+                     tool_mode=a.tool_mode, think_mode=a.think_mode)
     Xva, Yva = build(val_pairs, tok, uid, aid, tok.eot_id, a.block_size,
-                     pad_to=a.block_size, verbose=False, special=special, tool_mode=a.tool_mode)   # val은 늘 고정
+                     pad_to=a.block_size, verbose=False, special=special,
+                     tool_mode=a.tool_mode, think_mode=a.think_mode)   # val은 늘 고정
     stream = None
     if a.replay and a.replay_mode == 'stream':
         stream = ReplayStream(a.replay, a.replay_len, a.replay_batch, 20261130, rank, len(tok.vocab))
@@ -584,13 +723,16 @@ def main():
             batcher.pool, a.pool_batches, (1 - n_proc / n_fixed) * 100))
 
     steps_per_epoch = max(1, steps_per_epoch)
-    max_iters = int(a.epochs * steps_per_epoch)
-    max_iters = int(math.ceil(max_iters / a.eval_interval) * a.eval_interval)
+    if a.max_iters > 0:
+        max_iters = a.max_iters
+    else:
+        max_iters = int(a.epochs * steps_per_epoch)
+        max_iters = int(math.ceil(max_iters / a.eval_interval) * a.eval_interval)
     if ddp:     # GPU마다 맡은 데이터 길이가 달라 스텝 수가 어긋나면 all-reduce에서 멈춘다 → 가장 작은 값으로 맞춘다
         m = torch.tensor([max_iters], device=device)
         dist.all_reduce(m, op=dist.ReduceOp.MIN)
         max_iters = int(m.item())
-    print("  {:,} 스텝 ({:.1f} epoch)\n".format(max_iters, max_iters / steps_per_epoch))
+    print("  {:,} 스텝 ({:.2f} epoch)\n".format(max_iters, max_iters / steps_per_epoch))
 
     # val은 매번 같은 표본을 본다 — 무작위로 뽑으면 조기종료가 노이즈에 오탐한다
     # (train_gpt.py와 같은 수정. run22가 이걸로 9,500스텝에서 잘못 멈췄다)
@@ -614,16 +756,22 @@ def main():
                 torch.from_numpy(Y[ix].astype(np.int64)).to(device))
 
     if a.grad_ckpt:     # 11-23 400M·문맥 4096: 블록 활성값을 저장하지 않고 역전파 때 다시 계산(메모리↓, 시간 약 30%↑)
-        from torch.utils.checkpoint import checkpoint
-        for blk in model.blocks:
-            def wrap(orig):
-                def f(x, fc, cache=None, pos=0):
-                    if cache is None and torch.is_grad_enabled():
-                        return checkpoint(orig, x, fc, use_reentrant=False)
-                    return orig(x, fc, cache, pos)
-                return f
-            blk.forward = wrap(blk.forward)
-    net = (DDP(model, device_ids=[int(os.environ.get('LOCAL_RANK', 0))] if device.startswith('cuda') else None)
+        if arch == 'v2':
+            model.grad_ckpt = True      # model_v2 내장 체크포인팅 (loop_cfg / scale 게이트 지원)
+        else:
+            from torch.utils.checkpoint import checkpoint
+            for blk in model.blocks:
+                def wrap(orig):
+                    def f(x, fc, cache=None, pos=0):
+                        if cache is None and torch.is_grad_enabled():
+                            return checkpoint(orig, x, fc, use_reentrant=False)
+                        return orig(x, fc, cache, pos)
+                    return f
+                blk.forward = wrap(blk.forward)
+    # use_reentrant=False 체크포인팅은 루프 공유 가중치 + no_sync()와 static_graph=False에서 호환된다.
+    # (static_graph=True는 no_sync()와 충돌해 reducer.cpp INTERNAL ASSERT를 낸다.)
+    net = (DDP(model,
+               device_ids=[int(os.environ.get('LOCAL_RANK', 0))] if device.startswith('cuda') else None)
            if ddp else model)
 
     def loss_on(xb, yb, m=None):
@@ -632,11 +780,19 @@ def main():
         return F.cross_entropy(logits.float().view(-1, logits.size(-1)),
                                yb.view(-1), ignore_index=IGNORE)
 
-    decay = [q for n, q in model.named_parameters() if q.dim() >= 2 and 'tok_emb' not in n]
-    nodecay = [q for n, q in model.named_parameters() if q.dim() < 2 or 'tok_emb' in n]   # Decision.md
-    opt = torch.optim.AdamW([{'params': decay, 'weight_decay': 0.1},
-                             {'params': nodecay, 'weight_decay': 0.0}],
-                            lr=a.lr, betas=(0.9, 0.95))
+    gate_params = [q for n, q in model.named_parameters() if 'loop_gates' in n] if a.gate_lr > 0 else []
+    gate_ids = {id(q) for q in gate_params}
+    decay = [q for n, q in model.named_parameters()
+             if id(q) not in gate_ids and q.dim() >= 2 and 'tok_emb' not in n]
+    nodecay = [q for n, q in model.named_parameters()
+               if id(q) not in gate_ids and (q.dim() < 2 or 'tok_emb' in n)]   # Decision.md
+    param_groups = [
+        {'params': decay, 'weight_decay': 0.1, 'lr_mult': 1.0},
+        {'params': nodecay, 'weight_decay': 0.0, 'lr_mult': 1.0},
+    ]
+    if gate_params:
+        param_groups.append({'params': gate_params, 'weight_decay': 0.0, 'lr_mult': a.gate_lr / a.lr})
+    opt = torch.optim.AdamW(param_groups, lr=a.lr, betas=(0.9, 0.95))
 
     start_iter, best, bad = 0, 1e9, 0
     if a.resume and os.path.exists('{}/last.pt'.format(OUT)):
@@ -698,7 +854,8 @@ def main():
 
     base = dict(cfg=cfg, chars_per_token=cpt,
                 tokenizer={'kind': 'bpe', 'merges': tok.merges, 'vocab': tok.vocab},
-                special=special, tool_mode=a.tool_mode if has_tool_data else None)
+                special=special, tool_mode=a.tool_mode if has_tool_data else None,
+                think_mode=a.think_mode)
     hist, t0, ema, rema = [], time.time(), None, None
     bar = Progress(max_iters, mode=a.progress)
     logf = open('{}/train.log'.format(OUT), 'a', encoding='utf-8')
@@ -712,7 +869,13 @@ def main():
 
     PROBE = "빛의 속도는 얼마인가요?"
 
+    def pack_weights():
+        sd = model.state_dict()
+        return {k: v.half() for k, v in sd.items()} if a.save_fp16 else sd
+
     def save_last(it):
+        if a.no_save_last:
+            return
         torch.save({**base, 'model': model.state_dict(), 'optimizer': opt.state_dict(),
                     'scaler': scaler.state_dict() if scaler is not None else None,
                     'iter': it, 'best_val': best}, '{}/last.pt'.format(OUT))
@@ -722,13 +885,17 @@ def main():
         nonlocal best, bad
         L = evaluate()
         hist.append((it, L['train'], L['val']))
-        say("\nstep {:>5}  train {:.4f}  val {:.4f}  격차 {:+.4f}{}  {:.1f}분".format(
+        ginfo = ''
+        if getattr(model, 'loop_gates', None) is not None:
+            tg = torch.tanh(model.loop_gates.detach().float())
+            ginfo = '  gate|tanh| mean={:.3f} max={:.3f}'.format(tg.abs().mean().item(), tg.abs().max().item())
+        say("\nstep {:>5}  train {:.4f}  val {:.4f}  격차 {:+.4f}{}{}  {:.1f}분".format(
             it, L['train'], L['val'], L['val'] - L['train'],
-            "  replay {:.4f}".format(L['replay']) if 'replay' in L else '', (time.time() - t0) / 60))
+            "  replay {:.4f}".format(L['replay']) if 'replay' in L else '', ginfo, (time.time() - t0) / 60))
         say("  Q: {}\n  A: {}".format(PROBE, repr(answer(PROBE))))
         if L['val'] < best:
             best, bad = L['val'], 0
-            torch.save({**base, 'model': model.state_dict(), 'val': best, 'iter': it},
+            torch.save({**base, 'model': pack_weights(), 'val': best, 'iter': it},
                        '{}/best.pt'.format(OUT))
         else:
             bad += 1
@@ -747,7 +914,7 @@ def main():
     for it in range(start_iter, max_iters + 1):
         lr = lr_at(it)
         for g in opt.param_groups:
-            g['lr'] = lr
+            g['lr'] = lr * g.get('lr_mult', 1.0)
 
         if it % a.eval_interval == 0:
             stop = torch.zeros((), device=device)
@@ -760,7 +927,7 @@ def main():
 
         if it >= max_iters:
             if master:
-                torch.save({**base, 'model': model.state_dict(), 'iter': it}, '{}/final.pt'.format(OUT))
+                torch.save({**base, 'model': pack_weights(), 'iter': it}, '{}/final.pt'.format(OUT))
             break
         if a.max_minutes and it > start_iter and it % a.time_check == 0:
             over = torch.zeros((), device=device)

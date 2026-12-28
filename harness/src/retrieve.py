@@ -1,8 +1,8 @@
-"""검색기 교체판 — BM25 · 혼합(BM25 + 400M/75M 임베딩, RRF) · 75M 교차 인코더 리랭커(CrossRerank).
+"""검색기 교체판 — BM25 · 혼합(BM25 + 400M/75M 임베딩, RRF) · 400M/75M 교차 인코더 리랭커(CrossRerank).
 
     import retrieve
     hy = retrieve.Hybrid(Search())               # [(title, text, score)] — Search와 같은 모양
-    rr = retrieve.CrossRerank(hy)                # 400M Hybrid + 75M 교차 인코더 재정렬 (기본값)
+    rr = retrieve.CrossRerank(hy)                # 400M Hybrid + 400M ListKL 교차 인코더 재정렬 (기본값)
 
 세 검색기 모두 Search와 같은 호출 모양 `(q, k) -> [(title, text, score)]`이라 loop.py·bench2.py에서 바꿔 끼운다.
 
@@ -17,20 +17,20 @@
 벡터 행 i = 색인 문서 번호 i (둘 다 위키 jsonl 순서).
 
 ────────────────────────────────────────────────────────────────
-교차 인코더 재정렬 (CrossRerank) — 75M (notes/45)
+교차 인코더 재정렬 (CrossRerank) — 400M ListKL 기본 · 75M CE 폴백 (notes/45, notes/49)
 ────────────────────────────────────────────────────────────────
 Bi-encoder 재정렬(구 Rerank)은 문서 요약 학습 한계로 Set B 지문 적중이 70%→54%로 하락해 폐기하고,
-질문+문단을 함께 어텐션하는 75M 교차 인코더(36_rerank_75M/best.pt)를 학습했다.
-Hybrid 상위 n_docs=3개 문서 × 문서당 핵심어 상위 per_doc=3개 문단(평균 ~7.5후보)을 채점하고
-`score = rerank_logit + rrf_weight * (rrf / rrf_top)` (rrf_weight=4.0)로 결합한다:
-  - 같은 문서 안에서는 rrf_norm이 동일하므로 75M 교차 인코더가 100% 최적 문단을 고르고,
-  - 다른 문서 간에는 400M Hybrid 1차 합의를 존중해 75M이 확실할 때만 역전한다.
-실측(505문항): Set B 문서 R@1 84.2%→89.8%(+5.6%p, p=0.0227) · 지문 적중 72.6%→78.6%(+6.0%p),
-wiki_gold_eval_v2 문서 R@1 61.7%→65.2%(+3.5%p) · 통합 505문항 +39 -17 (p=0.0046).
+질문+문단을 함께 어텐션하는 교차 인코더를 학습했다:
+  1순위: 400M Listwise Soft-KL (37_rerank_400M_listkl/best.pt, DeepSeek 0~10점 13,764그룹 증류)
+         Hybrid 상위 n_docs=5개 문서 × 문서당 per_doc=3개 문단(평균 ~12.7후보), rrf_weight=3.0 결합.
+         실측(505문항): Set B 문서 R@1 84.2%→92.1% · 지문 적중 72.6%→88.4%(75M 대비 +9.8%p, p<0.0001),
+         wiki_gold_eval_v2 문서 R@1 61.7%→72.1%(외부 KURE-v1 단독 70.7% 추월) · 통합 505문항 80.6%(407/505, p=0.0001).
+  폴백 : 75M CE (36_rerank_75M/best.pt) — 400M 체크포인트가 없을 때 자동 사용 (n_docs=3, rrf_weight=4.0).
 """
 import collections
 import os
 import re
+import threading
 
 import numpy as np
 import torch
@@ -44,6 +44,7 @@ RRF_K = 60
 DEPTH = 100
 DENSE_MIN = 0.67
 DENSE_BM25_FLOOR = 0.62
+RERANK_MIN_LOGIT = 0.0
 DOT_CHUNK = 65536
 EMB_CKPT = 'runs/35_embed_400M_pilot/best.pt'
 EMB_VECS = 'data/wikisum/e400'
@@ -51,15 +52,38 @@ EMB_CANDIDATES = (
     ('400M', EMB_CKPT, EMB_VECS),
     ('75M', 'runs/embed_75M_stubC/last.pt', 'data/wikisum/c75'),
 )
-RERANK_CKPT = 'runs/36_rerank_75M/best.pt'
-RERANK_N_DOCS = 3
+RERANK_CKPT = 'runs/37_rerank_400M_listkl/best.pt'
+RERANK_CANDIDATES = (
+    ('400M', RERANK_CKPT, 5, 3, 3.0),
+    ('75M', 'runs/36_rerank_75M/best.pt', 3, 3, 4.0),
+)
+RERANK_N_DOCS = 5
 RERANK_PER_DOC = 3
-RERANK_RRF_WEIGHT = 4.0
+RERANK_RRF_WEIGHT = 3.0
+_UNSET = object()
+
+
+def resolve_rerank_assets(ckpt=None):
+    """사용 가능한 최상위 교차 인코더 리랭커 (tag, ckpt, n_docs, per_doc, rrf_weight)를 고른다."""
+    if ckpt:
+        p = _resolve_asset(ckpt)
+        if os.path.isfile(p):
+            return 'custom', ckpt, RERANK_N_DOCS, RERANK_PER_DOC, RERANK_RRF_WEIGHT
+        return None
+    # release/run.py가 런타임에 retrieve.RERANK_CKPT를 덮어쓴 경우를 최우선 존중한다.
+    if RERANK_CKPT != RERANK_CANDIDATES[0][1]:
+        if os.path.isfile(_resolve_asset(RERANK_CKPT)):
+            return 'custom', RERANK_CKPT, RERANK_N_DOCS, RERANK_PER_DOC, RERANK_RRF_WEIGHT
+        return None
+    for tag, c, nd, pd, rw in RERANK_CANDIDATES:
+        if os.path.isfile(_resolve_asset(c)):
+            return tag, c, nd, pd, rw
+    return None
 
 
 def rerank_available(ckpt=None):
-    """75M 교차 인코더 리랭커 체크포인트가 로컬에 있는지 확인한다."""
-    return os.path.isfile(_resolve_asset(ckpt or RERANK_CKPT))
+    """교차 인코더 리랭커 체크포인트(400M 기본 · 75M 폴백)가 로컬에 있는지 확인한다."""
+    return resolve_rerank_assets(ckpt) is not None
 
 
 def _resolve_asset(path):
@@ -102,23 +126,39 @@ def bigrams(s):
 
 
 class Encoder:
-    """GPTv2 임베딩 질문·문단 인코더 (train_embed.load_base + eval_embed75.encode_ours와 같은 규칙)."""
+    """GPTv2 임베딩 질문·문단 인코더 (첫 encode() 호출 시 지연 로드)."""
     def __init__(self, ckpt=EMB_CKPT, device='cpu'):
-        import sys
-        src_dir = os.path.join(_paths.ROOT, 'src')
-        if src_dir not in sys.path:
-            sys.path.insert(0, src_dir)
-        from train_embed import load_base, batch_ids, embed
-        self._batch_ids, self._embed = batch_ids, embed
-        ck, self.tok, self.model = load_base(_resolve_asset(ckpt), device)
-        self.model.eval()
+        self._ckpt_path = _resolve_asset(ckpt)
+        if not os.path.isfile(self._ckpt_path):
+            raise FileNotFoundError(self._ckpt_path)
         self.dev = device
-        e = ck.get('embed') or {}
-        self.qp, self.ql = e.get('q_prefix', '질문: '), e.get('q_len', 64)
-        self.dp, self.dl = e.get('d_prefix', '문서: '), e.get('d_len', 256)
+        self._lock = threading.Lock()
+        self.tok = self.model = None
+        self._batch_ids = self._embed = None
+        self.qp, self.ql = '질문: ', 64
+        self.dp, self.dl = '문서: ', 256
+
+    def _ensure_model(self):
+        if self.model is not None:
+            return
+        with self._lock:
+            if self.model is not None:
+                return
+            import sys
+            src_dir = os.path.join(_paths.ROOT, 'src')
+            if src_dir not in sys.path:
+                sys.path.insert(0, src_dir)
+            from train_embed import load_base, batch_ids, embed
+            ck, tok, model = load_base(self._ckpt_path, self.dev)
+            model.eval()
+            e = ck.get('embed') or {}
+            self.qp, self.ql = e.get('q_prefix', '질문: '), e.get('q_len', 64)
+            self.dp, self.dl = e.get('d_prefix', '문서: '), e.get('d_len', 256)
+            self._batch_ids, self._embed, self.tok, self.model = batch_ids, embed, tok, model
 
     @torch.no_grad()
     def encode(self, texts, query):
+        self._ensure_model()
         prefix, n = (self.qp, self.ql) if query else (self.dp, self.dl)
         # CPU/CUDA에서는 동적 패딩으로 짧은 질문 지연 단축 (인과 마스크 + 패딩 제외 평균이라 동일 벡터).
         dyn = self.dev != 'mps'
@@ -328,33 +368,58 @@ def _select_doc_candidates(hy, d, q, best, per_doc=RERANK_PER_DOC):
 
 
 class CrossRerank:
-    """400M Hybrid + 75M 교차 인코더 리랭커 (RRF prior 결합, notes/45).
+    """400M Hybrid + 400M ListKL(폴백 75M CE) 교차 인코더 리랭커 (RRF prior 결합, notes/45, notes/49).
 
     Search/Hybrid와 동일한 `(q, k) -> [(title, text, score)]` 및 `is_relevant` 인터페이스.
     """
-    def __init__(self, hybrid, ckpt=RERANK_CKPT, n_docs=RERANK_N_DOCS, per_doc=RERANK_PER_DOC,
-                 rrf_weight=RERANK_RRF_WEIGHT, device='cpu', scorer=None, batch_size=16):
+    def __init__(self, hybrid, ckpt=None, n_docs=None, per_doc=None,
+                 rrf_weight=None, device='cpu', scorer=None, batch_size=16, min_logit=_UNSET):
         self.hy = hybrid
-        self.n_docs = n_docs
-        self.per_doc = per_doc
-        self.rrf_weight = float(rrf_weight)
+        resolved = resolve_rerank_assets(ckpt) if scorer is None else None
+        if resolved is not None:
+            self.tag, ckpt_sel, d_nd, d_pd, d_rw = resolved
+        else:
+            self.tag, ckpt_sel, d_nd, d_pd, d_rw = 'custom', (ckpt or RERANK_CKPT), RERANK_N_DOCS, RERANK_PER_DOC, RERANK_RRF_WEIGHT
+        self.n_docs = d_nd if n_docs is None else n_docs
+        self.per_doc = d_pd if per_doc is None else per_doc
+        self.rrf_weight = float(d_rw if rrf_weight is None else rrf_weight)
         self.dev = device
         self.batch_size = batch_size
         self._scorer = scorer
+        self.min_logit = (None if scorer is not None else RERANK_MIN_LOGIT) if min_logit is _UNSET else min_logit
+        self._last_rr_max = None
+        self._lock = threading.Lock()
+        self.tok = self.model = self._score_pairs = None
+        self.q_len, self.max_len = 80, 384
+        self._ckpt_path = None
         if scorer is None:
+            self._ckpt_path = _resolve_asset(ckpt_sel)
+            if not os.path.isfile(self._ckpt_path):
+                raise FileNotFoundError(self._ckpt_path)
+
+    def _ensure_model(self):
+        if self.model is not None:
+            return
+        with self._lock:
+            if self.model is not None:
+                return
             import sys
             src_dir = os.path.join(_paths.ROOT, 'src')
             if src_dir not in sys.path:
                 sys.path.insert(0, src_dir)
             from train_rerank import load_reranker, score_pairs
-            ck, self.tok, self.model = load_reranker(_resolve_asset(ckpt), device)
+            ck, tok, model = load_reranker(self._ckpt_path, self.dev)
             rm = ck.get('rerank') or {}
             self.q_len = int(rm.get('q_len', 80))
             self.max_len = int(rm.get('max_len', 384))
-            self._score_pairs = score_pairs
+            self._score_pairs, self.tok, self.model = score_pairs, tok, model
 
     def is_relevant(self, hits, rag_min):
-        return self.hy.is_relevant(hits, rag_min)
+        if not self.hy.is_relevant(hits, rag_min):
+            return False
+        if self.min_logit is not None and self._last_rr_max is not None and self._last_rr_max < float(self.min_logit):
+            return False
+        return True
 
     def close(self):
         self.hy.close()
@@ -362,6 +427,7 @@ class CrossRerank:
     def _score(self, q, pairs):
         if self._scorer is not None:
             return list(self._scorer(q, pairs))
+        self._ensure_model()
         return self._score_pairs(
             self.model, self.tok, q, pairs, self.dev,
             q_len=self.q_len, max_len=self.max_len, bs=self.batch_size,
@@ -370,6 +436,7 @@ class CrossRerank:
         )
 
     def __call__(self, q, k=3):
+        self._last_rr_max = None
         order, best, _, sc_map = self.hy.ranked(q)
         if not order:
             return []
@@ -384,6 +451,7 @@ class CrossRerank:
         if not cands:
             return []
         rr_scores = self._score(q, cands)
+        self._last_rr_max = float(max(rr_scores)) if rr_scores else None
         ranked = []
         for (d, rrf_n, t, x), rs in zip(meta, rr_scores):
             ranked.append((float(rs) + self.rrf_weight * rrf_n, d, t, x))
@@ -411,5 +479,5 @@ def build_retriever(search, use_rerank=True, emb_ckpt=None, emb_vecs=None, emb_d
                                  if emb_device != 'cpu' or emb_ckpt else None),
                 vecs=emb_vecs)
     if use_rerank and rerank_available(rerank_ckpt):
-        return CrossRerank(hy, ckpt=rerank_ckpt or RERANK_CKPT, device=rerank_device), 'hybrid+rerank'
+        return CrossRerank(hy, ckpt=rerank_ckpt, device=rerank_device), 'hybrid+rerank'
     return hy, 'hybrid'

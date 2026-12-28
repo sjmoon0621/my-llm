@@ -14,11 +14,11 @@ sys.path.insert(0, str(ROOT / 'src'))
 import commands
 from bm25 import BM25, query_terms
 from bpe import BPE, BYTE_TOK, EOT, UNK
-from gen import GGUFLM, GenerationCancelled, Streamer, _ckpt_name, _resolve_device, checkpoint_tool_mode
+from gen import GGUFLM, GenerationCancelled, LM, Streamer, _ckpt_name, _resolve_device, checkpoint_tool_mode
 from index import Passages, passages, top_passages
 from loop import ContextBudgetError, Session, ToolProtocolError
 import retrieve
-from tools import calc, compress_passage, find_expr, homonym_penalty, is_overview_query, route, wants_search
+from tools import calc, compress_passage, find_expr, homonym_penalty, is_overview_query, looks_like_schedule_request, route, wants_search
 
 
 class CharTokenizer:
@@ -578,6 +578,27 @@ class HarnessTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '여러 모델'):
                 commands.resolve_model('32_sft', d)
 
+    def test_rl_checkpoint_discovery_and_labels(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs_dir = Path(d, 'runs'); runs_dir.mkdir()
+            (runs_dir / '28_400M_pretrain').mkdir()
+            (runs_dir / '28_400M_pretrain' / 'best.pt').touch()
+            r41 = runs_dir / '41_rlvr_grpo_400m'; r41.mkdir()
+            (r41 / 'best.pt').touch()
+            r42 = runs_dir / '42_rlaif_400m'; r42.mkdir()
+            for fn in ('r1_best.pt', 'r2_best.pt', 'r3_best.pt'):
+                (r42 / fn).touch()
+            with mock.patch.object(commands._paths, 'ROOT', d), \
+                    mock.patch.object(commands._paths, 'FROZEN', False):
+                found = commands.models(str(runs_dir))
+            labels = [commands.model_label(p) for p in found]
+            self.assertEqual(labels, [
+                '400M · RLVR GRPO (run41 · best)',
+                '400M · RLAIF (run42 · R1 best)',
+                '400M · RLAIF (run42 · R2 best)',
+                '400M · RLAIF (run42 · R3 best)',
+            ])
+
     def test_query_terms_compress_and_hybrid_relevance_mmap(self):
         import numpy as np
         # 조사·구어 질문어 제거 확인
@@ -939,6 +960,145 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(hits2[0][0], '문서B')
         rr.close()
         self.assertTrue(hy.closed)
+
+    def test_min_p_filtering_and_minp_command(self):
+        import math
+        import torch
+
+        lm = object.__new__(LM)
+        lm.block = 32
+        lm.cfg = {'vocab_size': 20}
+        lm.tdev = torch.device('cpu')
+        lm.special = {'eot': 1, 'user': 2}
+        lm.ban = []
+        lm._start = lambda: None
+        base = torch.full((20,), -100.0)
+        base[10] = math.log(0.80)
+        base[11] = math.log(0.19)
+        base[12] = math.log(0.01)
+        lm._step = lambda st, cur: base.clone()
+
+        seen = []
+        real_multinomial = torch.multinomial
+
+        def spy_multinomial(p, num_samples, *a, **k):
+            seen.append(p.detach().clone())
+            return real_multinomial(p, num_samples, *a, **k)
+
+        with mock.patch('gen.torch.multinomial', side_effect=spy_multinomial):
+            list(lm.generate([5], n=1, temp=1.0, top_k=50, rep=1.0, min_p=0.1))
+            out_greedy = list(lm.generate([5], n=1, temp=1.0, top_k=1, rep=1.0, min_p=0.9))
+
+        self.assertGreater(float(seen[0][10]), 0.0)
+        self.assertGreater(float(seen[0][11]), 0.0)
+        self.assertEqual(float(seen[0][12]), 0.0)
+        self.assertEqual(out_greedy, [10])
+        self.assertGreater(float(seen[1][10]), 0.0)
+
+        sess = Session(ScriptedLM('auto', [], block=128))
+        self.assertEqual(sess.gen, {'n': 300, 'temp': 0.3, 'top_k': 50, 'min_p': 0.08, 'rep': 1.2})
+        commands.apply('/minp 0.05', sess, sess.lm)
+        self.assertAlmostEqual(sess.gen['min_p'], 0.05)
+        for bad in ('/minp 1.5', '/minp -0.1', '/minp'):
+            with self.assertRaises(ValueError):
+                commands.apply(bad, sess, sess.lm)
+        self.assertEqual(
+            commands.model_label('runs/42_rlaif_400m/sj-400m-rlaif-r2-q8_0.gguf'),
+            '400M · RLAIF (run42 · R2 Q8)',
+        )
+
+    def test_cross_rerank_abstain_gate_and_lazy_init(self):
+        import numpy as np
+
+        class FakePassages:
+            def __init__(self):
+                self.titles = ['문서A', '문서B']
+                self._items = [
+                    ('문서A', '문서A의 설명이다.'),
+                    ('문서B', '문서B의 설명이다.'),
+                ]
+
+            def __getitem__(self, i):
+                return self._items[i]
+
+        class FakeHybrid:
+            def __init__(self):
+                self.ps = FakePassages()
+
+            def doc_passages(self, d):
+                return [d]
+
+            def ranked(self, q):
+                return [0, 1], {0: 0, 1: 1}, np.zeros(2), {0: 0.032, 1: 0.016}
+
+            def is_relevant(self, hits, rag_min):
+                return bool(hits) and rag_min <= 20.0
+
+            def close(self):
+                pass
+
+        hy = FakeHybrid()
+        self.assertEqual(retrieve.RERANK_MIN_LOGIT, 0.0)
+        rr_low = retrieve.CrossRerank(
+            hy, n_docs=2, per_doc=1, rrf_weight=4.0,
+            scorer=lambda q, pairs: [-0.5] * len(pairs), min_logit=0.0,
+        )
+        hits_low = rr_low('질문', k=2)
+        self.assertFalse(rr_low.is_relevant(hits_low, 20.0))
+
+        rr_high = retrieve.CrossRerank(
+            hy, n_docs=2, per_doc=1, rrf_weight=4.0,
+            scorer=lambda q, pairs: [0.5] * len(pairs), min_logit=0.0,
+        )
+        hits_high = rr_high('질문', k=2)
+        self.assertTrue(rr_high.is_relevant(hits_high, 20.0))
+
+        with tempfile.TemporaryDirectory() as d:
+            emb_pt = Path(d, 'emb.pt'); emb_pt.write_bytes(b'x')
+            rr_pt = Path(d, 'rr.pt'); rr_pt.write_bytes(b'x')
+            enc = retrieve.Encoder(ckpt=str(emb_pt), device='cpu')
+            self.assertIsNone(enc.model)
+            self.assertIsNone(enc.tok)
+            rr_lazy = retrieve.CrossRerank(hy, ckpt=str(rr_pt))
+            self.assertIsNone(rr_lazy.model)
+            self.assertIsNone(rr_lazy.tok)
+            self.assertEqual(rr_lazy.min_logit, retrieve.RERANK_MIN_LOGIT)
+
+    def test_wants_search_chitchat_and_schedule_misfire_guard(self):
+        for q in (
+            '너 이름이 뭐야?',
+            '오늘 점심 메뉴 추천해줘',
+            '기분 전환할 수 있는 거 뭐 없을까?',
+            '로또 1등 번호 찍어줘',
+        ):
+            self.assertFalse(wants_search(q), msg=q)
+        for q in (
+            '1938년 개관한 사립 미술관 이름은?',
+            '도널드 트럼프는 누구야?',
+        ):
+            self.assertTrue(wants_search(q), msg=q)
+
+        self.assertTrue(looks_like_schedule_request('내일 오후 4시 포스터 발표 일정 추가해줘'))
+        self.assertFalse(looks_like_schedule_request('오늘 저녁 뉴스 9시 톱기사 제목을 방송 전에 미리 정확히 적어 줘.'))
+
+        lm = ScriptedLM('auto', [
+            ([1004], None),
+            (list(map(ord, 'schedule add 오늘 저녁 뉴스 9시')), 1005),
+            ([ord('알')], None),
+            ([ord('겠'), ord('어')], 1003),
+        ], block=256)
+        org = mock.Mock(side_effect=AssertionError('organizer must not be called'))
+        sess = Session(lm, organizer=org)
+        sess.gen['n'] = 64
+        sess.tools['schedule'] = True
+        sess.tools['search'] = False
+        events = list(sess.step('오늘 저녁 뉴스 9시 톱기사 제목을 방송 전에 미리 정확히 적어 줘.'))
+        org.assert_not_called()
+        self.assertEqual(next(e for e in events if e[0] == 'tool'), ('tool', None, None, None))
+        self.assertEqual(next(e for e in events if e[0] == 'done')[1], '알겠어')
+        self.assertEqual(sess.last['decision']['blocked_tool'], 'schedule')
+        self.assertEqual(sess.last['decision']['backend'], 'guard')
+        self.assertEqual(lm.calls[2]['kwargs']['ban'], {1004})
 
 
 if __name__ == '__main__':

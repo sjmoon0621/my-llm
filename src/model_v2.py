@@ -173,13 +173,86 @@ class Block(nn.Module):
         self.ffn = SwiGLU(C)
         self.drop = nn.Dropout(drop)
 
-    def forward(self, x, freqs_cis, cache=None, pos=0):
+    def forward(self, x, freqs_cis, cache=None, pos=0, scale=None, scale_ffn=None, n1=None, n2=None):
+        norm1 = self.n1 if n1 is None else n1
+        norm2 = self.n2 if n2 is None else n2
+        s_ffn = scale if scale_ffn is None else scale_ffn
         if cache is None:
-            x = x + self.drop(self.attn(self.n1(x), freqs_cis))
-            return x + self.drop(self.ffn(self.n2(x)))
-        y, cache = self.attn(self.n1(x), freqs_cis, cache, pos)
-        x = x + self.drop(y)
-        return x + self.drop(self.ffn(self.n2(x))), cache
+            y = self.drop(self.attn(norm1(x), freqs_cis))
+            if scale is not None:
+                y = (scale.to(y.dtype) if torch.is_tensor(scale) else scale) * y
+            x = x + y
+            f = self.drop(self.ffn(norm2(x)))
+            if s_ffn is not None:
+                f = (s_ffn.to(f.dtype) if torch.is_tensor(s_ffn) else s_ffn) * f
+            return x + f
+        y, cache = self.attn(norm1(x), freqs_cis, cache, pos)
+        y = self.drop(y)
+        if scale is not None:
+            y = (scale.to(y.dtype) if torch.is_tensor(scale) else scale) * y
+        x = x + y
+        f = self.drop(self.ffn(norm2(x)))
+        if s_ffn is not None:
+            f = (s_ffn.to(f.dtype) if torch.is_tensor(s_ffn) else s_ffn) * f
+        return x + f, cache
+
+
+def build_exec_plan(n_layer, loop_start=0, loop_end=0, loop_repeats=1,
+                    loop_mode='core', loop_gate=False, loop_chunk_size=0):
+    """물리 블록 실행 순서 [(phys_idx, gate_idx_or_None), ...] 를 만든다 (notes/48, notes/51).
+
+    - loop_repeats <= 1 또는 loop_end <= loop_start: 표준 순차 실행(기존과 100% 동일).
+    - loop_mode='core' (B안 Recurrent Core / Prelude-Core-Coda):
+        [0..loop_start-1] → ([loop_start..loop_end-1] × R회) → [loop_end..n_layer-1]
+    - loop_mode='local' (A안 UpLoop):
+        loop_start..loop_end-1 각 층을 제자리에서 R회 반복.
+    - loop_mode='chunk' (계층 대역 블록 반복):
+        [loop_start..loop_end)를 loop_chunk_size개씩 묶어 각 묶음을 R회 반복.
+        예: start=4, end=22, chunk_size=6, R=2 → (4..9)×2, (10..15)×2, (16..21)×2 (총 44층).
+    - loop_gate=True: r >= 2 반복 단계마다 0-초기화 게이트 tanh(g)를 잔차에 곱해
+      스텝 0 항등 출력과 표준 GGUF 언롤(wo·w_down에 tanh(g) 흡수)을 동시에 보장한다.
+    """
+    R = int(loop_repeats)
+    ls, le = int(loop_start), int(loop_end)
+    if R <= 1 or le <= ls:
+        return [(i, None) for i in range(n_layer)], 0
+    assert 0 <= ls < le <= n_layer, (ls, le, n_layer)
+    plan, g = [], 0
+    for i in range(ls):
+        plan.append((i, None))
+    if loop_mode == 'core':
+        for r in range(R):
+            for i in range(ls, le):
+                if loop_gate and r >= 1:
+                    plan.append((i, g))
+                    g += 1
+                else:
+                    plan.append((i, None))
+    elif loop_mode == 'local':
+        for i in range(ls, le):
+            for r in range(R):
+                if loop_gate and r >= 1:
+                    plan.append((i, g))
+                    g += 1
+                else:
+                    plan.append((i, None))
+    elif loop_mode == 'chunk':
+        cs = int(loop_chunk_size) if loop_chunk_size else max(1, (le - ls) // 3)
+        assert (le - ls) % cs == 0, f'(loop_end-loop_start)={le - ls}가 chunk_size={cs}로 나누어떨어지지 않음'
+        for c0 in range(ls, le, cs):
+            c1 = c0 + cs
+            for r in range(R):
+                for i in range(c0, c1):
+                    if loop_gate and r >= 1:
+                        plan.append((i, g))
+                        g += 1
+                    else:
+                        plan.append((i, None))
+    else:
+        raise ValueError(f'지원하지 않는 loop_mode: {loop_mode}')
+    for i in range(le, n_layer):
+        plan.append((i, None))
+    return plan, g
 
 
 class GPTv2(nn.Module):
@@ -195,6 +268,34 @@ class GPTv2(nn.Module):
         qk = bool(cfg.get('qk_norm', False))       # 구 체크포인트엔 키가 없다 → False
         self.z_loss = float(cfg.get('z_loss', 0.0))  # 0이면 기존과 동일
         self.blocks = nn.ModuleList([Block(C, H, KV, drop, qk) for _ in range(L)])
+        # 사후 구조 확장 (notes/48, notes/51): 구 체크포인트엔 loop_* 키가 없다 → 표준 1회 실행
+        self._plan, n_gates = build_exec_plan(
+            L,
+            loop_start=cfg.get('loop_start', 0),
+            loop_end=cfg.get('loop_end', 0),
+            loop_repeats=cfg.get('loop_repeats', 1),
+            loop_mode=cfg.get('loop_mode', 'core'),
+            loop_gate=bool(cfg.get('loop_gate', False)),
+            loop_chunk_size=cfg.get('loop_chunk_size', 0),
+        )
+        self.effective_layers = len(self._plan)
+        self.grad_ckpt = False
+        self.loop_gate_type = cfg.get('loop_gate_type', 'scalar')
+        self.loop_sep_norm = bool(cfg.get('loop_sep_norm', False))
+        self.loop_gates = None
+        self.loop_gate_attn = None
+        self.loop_gate_ffn = None
+        self.loop_n1 = None
+        self.loop_n2 = None
+        if n_gates > 0:
+            if self.loop_gate_type == 'vector':
+                self.loop_gate_attn = nn.Parameter(torch.zeros(n_gates, C))
+                self.loop_gate_ffn = nn.Parameter(torch.zeros(n_gates, C))
+            else:
+                self.loop_gates = nn.Parameter(torch.zeros(n_gates))
+            if self.loop_sep_norm:
+                self.loop_n1 = nn.ModuleList([RMSNorm(C) for _ in range(n_gates)])
+                self.loop_n2 = nn.ModuleList([RMSNorm(C) for _ in range(n_gates)])
         self.norm_f = RMSNorm(C)
         self.head = nn.Linear(C, V, bias=False)
         # weight tying — 임베딩 비중이 크면(소형) 묶고, 작아지면(400M: 32k×1024 = 전체의 8.5%) 푼다.
@@ -217,6 +318,19 @@ class GPTv2(nn.Module):
             if isinstance(m, nn.Linear) and m.bias is not None:
                 nn.init.zeros_(m.bias)
 
+    def _step_mods(self, g_i):
+        if g_i is None:
+            return None, None, None, None
+        if self.loop_gate_type == 'vector':
+            sa = torch.tanh(self.loop_gate_attn[g_i])
+            sf = torch.tanh(self.loop_gate_ffn[g_i])
+        else:
+            sa = torch.tanh(self.loop_gates[g_i])
+            sf = sa
+        n1 = self.loop_n1[g_i] if self.loop_n1 is not None else None
+        n2 = self.loop_n2[g_i] if self.loop_n2 is not None else None
+        return sa, sf, n1, n2
+
     def forward(self, idx, targets=None, caches=None, pos=0):
         """caches를 주면 (logits, caches)를 돌려준다. 훈련 경로는 그대로다."""
         B, T = idx.shape
@@ -224,8 +338,21 @@ class GPTv2(nn.Module):
         f = self.freqs_cis
         if caches is None:
             f = f[:T]
-            for blk in self.blocks:
-                x = blk(x, f)
+            use_ckpt = self.grad_ckpt and torch.is_grad_enabled()
+            if use_ckpt:
+                from torch.utils.checkpoint import checkpoint
+            for phys_i, g_i in self._plan:
+                blk = self.blocks[phys_i]
+                sa, sf, n1, n2 = self._step_mods(g_i)
+                if use_ckpt:
+                    if g_i is None:
+                        x = checkpoint(blk, x, f, use_reentrant=False)
+                    else:
+                        x = checkpoint(
+                            lambda a, b, s1, s2, _blk=blk, _n1=n1, _n2=n2: _blk(a, b, None, 0, s1, s2, _n1, _n2),
+                            x, f, sa, sf, use_reentrant=False)
+                else:
+                    x = blk(x, f) if g_i is None else blk(x, f, None, 0, sa, sf, n1, n2)
             logits = self.head(self.norm_f(x))
             if targets is None:
                 return logits, None
@@ -238,14 +365,16 @@ class GPTv2(nn.Module):
                 loss = loss + self.z_loss * (lz ** 2).mean()
             return logits, loss
         new = []
-        for blk, c in zip(self.blocks, caches):
-            x, c = blk(x, f, c, pos)
+        for (phys_i, g_i), c in zip(self._plan, caches):
+            blk = self.blocks[phys_i]
+            sa, sf, n1, n2 = self._step_mods(g_i)
+            x, c = blk(x, f, c, pos) if g_i is None else blk(x, f, c, pos, sa, sf, n1, n2)
             new.append(c)
         return self.head(self.norm_f(x)), new
 
     def empty_cache(self):
-        """층마다 (k, v) 자리. 첫 호출에서 None이 실제 텐서로 채워진다."""
-        return [(None, None) for _ in self.blocks]
+        """실행 스텝(가상 층)마다 (k, v) 자리. R=1이면 물리 층 수와 같다."""
+        return [(None, None) for _ in self._plan]
 
     def grow_positions(self, new_T):
         """RoPE는 표를 늘릴 필요가 없다 — 주파수 식으로 다시 계산하면 끝.

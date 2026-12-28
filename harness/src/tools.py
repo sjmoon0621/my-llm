@@ -380,8 +380,31 @@ QUESTION_CUE = re.compile(
 )
 
 
+_NON_SEARCH_CHAT = re.compile(
+    r'너\s*(?:이름|누구|정체|뭐야|몇\s*살)|니\s*이름|자기\s*소개|안녕|고마워|감사'
+    r'|(?:점심|저녁|아침|야식)\s*메뉴|기분\s*전환|선물\s*추천|생일\s*선물'
+    r'|비밀번호|로또|1등\s*번호|톱기사|뉴스.*미리'
+)
+_SCHEDULE_INTENT = re.compile(
+    r'일정|약속|스케줄|캘린더|알림|알람|리마인드'
+    r'|추가(?:해|하)|등록(?:해|하)|잡아(?:줘|라)|예약(?:해|하)'
+    r'|기억해|적어\s*놔|삭제(?:해|하)|취소(?:해|하)|확인(?:해|하)|보여\s*줘'
+)
+_SCHEDULE_BLOCK = re.compile(r'톱기사|뉴스.*미리|예측|로또|비밀번호')
+
+
 def wants_search(msg):
+    if _NON_SEARCH_CHAT.search(msg or ''):
+        return False
     return bool(QUESTION_CUE.search(msg))
+
+
+def looks_like_schedule_request(msg):
+    """사용자 질문이 실제 일정/알림 등록·조회 의도인지 가드한다."""
+    text = (msg or '').strip()
+    if not text or _SCHEDULE_BLOCK.search(text):
+        return False
+    return bool(_SCHEDULE_INTENT.search(text))
 
 
 def route(msg):

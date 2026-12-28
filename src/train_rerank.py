@@ -66,12 +66,16 @@ def load_base_reranker(path, dev, drop=0.0):
 
 
 def load_reranker(path, dev):
-    """학습된 리랭커 체크포인트(best.pt 등)를 추론 모드로 불러온다."""
+    """학습된 리랭커 체크포인트(best.pt 등)를 추론 모드로 불러온다 (75M·400M, fp16/fp32 겸용)."""
     ck = torch.load(path, map_location='cpu', weights_only=False)
     cfg = ck['cfg']
     tok = BPE([tuple(m) for m in ck['tokenizer']['merges']], list(ck['tokenizer']['vocab']))
     model = Reranker(cfg, drop=0.0)
-    model.backbone.load_state_dict(ck['model'])
+    # 400M 리랭커 저장 시 미사용 LM head(head.weight)를 생략할 수 있어 strict=False 허용
+    missing, unexpected = model.backbone.load_state_dict(ck['model'], strict=False)
+    bad_missing = [k for k in missing if k != 'head.weight']
+    if bad_missing or unexpected:
+        raise RuntimeError(f'리랭커 가중치 불일치: missing={bad_missing} unexpected={unexpected}')
     model.score_head.load_state_dict(ck['score_head'])
     model.eval()
     return ck, tok, model.to(dev)
@@ -122,8 +126,18 @@ def pretokenize(groups, tok, q_len, max_len):
     for g in groups:
         q = g['q']
         seqs = [encode_pair(tok, q, c['title'], c['text'], q_len=q_len, max_len=max_len) for c in g['cands']]
-        out.append(seqs)
+        scores = g.get('scores')
+        out.append((seqs, [float(s) for s in scores] if scores is not None else None))
     return out
+
+
+def compute_ndcg_at_k(pred_order, rels, k=3):
+    """0~10 연속 관련도 점수 rels에 대한 NDCG@k (선형 이득)."""
+    k = min(k, len(rels))
+    dcg = sum(rels[idx] / math.log2(rank + 2) for rank, idx in enumerate(pred_order[:k]))
+    ideal = sorted(rels, reverse=True)[:k]
+    idcg = sum(r / math.log2(rank + 2) for rank, r in enumerate(ideal))
+    return dcg / idcg if idcg > 0 else 1.0
 
 
 def main():
@@ -131,6 +145,10 @@ def main():
     ap.add_argument('--init', required=True)
     ap.add_argument('--data-dir', default='data/rerank75')
     ap.add_argument('--run', required=True)
+    ap.add_argument('--loss', default='ce', choices=('ce', 'listkl'),
+                    help='ce: cands[0] 이진 listwise CE · listkl: 교사 scores(0~10) 기반 Soft-KL 증류')
+    ap.add_argument('--temp', type=float, default=2.0, help='listkl 교사 softmax 온도 τ')
+    ap.add_argument('--save-fp16', action='store_true', help='best.pt 가중치를 fp16 + LM head 제외로 경량 저장')
     ap.add_argument('--epochs', type=float, default=3.0)
     ap.add_argument('--batch-size', type=int, default=16, help='전역 그룹 배치 크기 (그룹당 8후보 → B*8 시퀀스)')
     ap.add_argument('--grad-accum', type=int, default=2, help='그래디언트 누적 마이크로배치 수')
@@ -235,13 +253,33 @@ def main():
         frac = min(1.0, max(0.0, (i - warmup) / max(1, total_steps - warmup)))
         return a.min_lr + (a.lr - a.min_lr) * 0.5 * (1.0 + math.cos(math.pi * frac))
 
-    rerank_meta = dict(q_len=a.q_len, max_len=a.max_len, group_size=G)
+    rerank_meta = dict(q_len=a.q_len, max_len=a.max_len, group_size=G, loss=a.loss, temp=a.temp)
+
+    if a.loss == 'listkl':
+        assert all(s is not None and len(s) == G for _, s in train_seqs), 'listkl 모드는 모든 train 그룹에 scores(길이 G)가 필요합니다'
+        assert all(s is not None and len(s) == G for _, s in val_seqs), 'listkl 모드는 모든 val 그룹에 scores(길이 G)가 필요합니다'
+
+    def compute_loss(sc, sub_scores, reduction='mean'):
+        if a.loss == 'ce':
+            return F.cross_entropy(sc, torch.zeros(sc.shape[0], dtype=torch.long, device=dev), reduction=reduction)
+        t_sc = torch.tensor(sub_scores, dtype=torch.float32, device=dev)
+        p_t = F.softmax(t_sc / a.temp, dim=1)
+        log_p_s = F.log_softmax(sc.float(), dim=1)
+        per_grp = F.kl_div(log_p_s, p_t, reduction='none').sum(dim=1)
+        return per_grp.sum() if reduction == 'sum' else per_grp.mean()
 
     def save(name, val_r1, val_mrr, step, full=False):
         if not master:
             return
+        use_fp16_save = bool(a.save_fp16 and not full)
+        bb_sd = {}
+        for k, v in model.backbone.state_dict().items():
+            if use_fp16_save and k == 'head.weight':
+                continue
+            t = v.detach().cpu()
+            bb_sd[k] = t.half() if (use_fp16_save and t.is_floating_point()) else t
         payload = {**{k: ck[k] for k in ('cfg', 'tokenizer', 'chars_per_token') if k in ck},
-                   'model': {k: v.detach().cpu() for k, v in model.backbone.state_dict().items()},
+                   'model': bb_sd,
                    'score_head': {k: v.detach().cpu() for k, v in model.score_head.state_dict().items()},
                    'rerank': rerank_meta, 'iter': step, 'val_r1': val_r1, 'val_mrr': val_mrr, 'init': a.init}
         if full:
@@ -257,31 +295,40 @@ def main():
         if not master:
             return 0.0, 0.0, 0.0
         model.eval()
-        tot_loss, r1, mrr = 0.0, 0, 0.0
+        tot_loss, r1, metric_sum = 0.0, 0, 0.0
         ev_b = max(1, min(8, micro_b * 2))
         with torch.no_grad(), torch.amp.autocast('cuda', dtype=torch.float16, enabled=use_amp):
             for s in range(0, len(val_seqs), ev_b):
                 chunk = val_seqs[s:s + ev_b]
-                flat = [seq for grp in chunk for seq in grp]
+                flat = [seq for seqs, _ in chunk for seq in seqs]
+                sub_scores = [sc_list for _, sc_list in chunk]
                 idx, lengths = collate_seqs(flat, a.max_len, dev, dyn_pad=a.dyn_pad)
                 sc = model(idx, lengths).view(len(chunk), G)
-                loss = F.cross_entropy(sc, torch.zeros(len(chunk), dtype=torch.long, device=dev), reduction='sum')
+                loss = compute_loss(sc, sub_scores, reduction='sum')
                 tot_loss += loss.item()
-                order = torch.argsort(sc, dim=1, descending=True)
-                pos_rank = (order == 0).nonzero(as_tuple=False)[:, 1] + 1
-                r1 += int((pos_rank == 1).sum().item())
-                mrr += float((1.0 / pos_rank.float()).sum().item())
+                order = torch.argsort(sc, dim=1, descending=True).cpu().tolist()
+                if a.loss == 'ce':
+                    for ord_i in order:
+                        pos_rank = ord_i.index(0) + 1
+                        r1 += int(pos_rank == 1)
+                        metric_sum += 1.0 / pos_rank
+                else:
+                    for ord_i, rels in zip(order, sub_scores):
+                        max_rel = max(rels)
+                        r1 += int(rels[ord_i[0]] >= max_rel - 1e-6)
+                        metric_sum += compute_ndcg_at_k(ord_i, rels, k=3)
         model.train()
         if dev == 'mps':
             torch.mps.empty_cache()
         n = max(1, len(val_seqs))
-        return tot_loss / n, r1 / n, mrr / n
+        return tot_loss / n, r1 / n, metric_sum / n
 
+    metric_name = 'NDCG@3' if a.loss == 'listkl' else 'MRR'
     step, best_mrr = 0, -1.0
     last_path = os.path.join(out, 'last.pt')
     if a.resume and os.path.isfile(last_path):
         st = torch.load(last_path, map_location='cpu', weights_only=False)
-        model.backbone.load_state_dict(st['model'])
+        model.backbone.load_state_dict(st['model'], strict=False)
         model.score_head.load_state_dict(st['score_head'])
         if 'opt' in st:
             opt.load_state_dict(st['opt'])
@@ -289,17 +336,17 @@ def main():
             scaler.load_state_dict(st['scaler'])
         step = int(st.get('iter', 0))
         best_mrr = float(st.get('best_mrr', st.get('val_mrr', -1.0)))
-        say('재개 {} · step {} · best_mrr {:.4f}'.format(last_path, step, best_mrr))
+        say('재개 {} · step {} · best_{} {:.4f}'.format(last_path, step, metric_name, best_mrr))
 
-    say('init {} · {:.1f}M · train {}그룹 · val {}그룹 (G={}) · 토크나이징 {:.1f}초 · B={} (accum {}) · '
+    say('init {} · {:.1f}M · loss={} (τ={}) · train {}그룹 · val {}그룹 (G={}) · 토크나이징 {:.1f}초 · B={} (accum {}) · '
         'steps {} ({:.1f}ep) · lr {} · {} · world {} · amp {} · dyn_pad {}'.format(
-            a.init, sum(p.numel() for p in params) / 1e6, len(train_seqs), len(val_seqs), G,
+            a.init, sum(p.numel() for p in params) / 1e6, a.loss, a.temp, len(train_seqs), len(val_seqs), G,
             time.time() - t_tok, a.batch_size, a.grad_accum, total_steps, a.epochs, a.lr, dev, world, use_amp, a.dyn_pad))
 
     if step == 0:
         vl, vr1, vmrr = evaluate()
         best_mrr = vmrr
-        say('step 0 · val loss {:.4f} · R@1 {:.1%} · MRR {:.4f}'.format(vl, vr1, vmrr))
+        say('step 0 · val loss {:.4f} · R@1 {:.1%} · {} {:.4f}'.format(vl, vr1, metric_name, vmrr))
     if ddp:
         import torch.distributed as dist
         dist.barrier()
@@ -330,13 +377,18 @@ def main():
         step_loss_val, step_hit = 0.0, 0
         for mi in range(a.grad_accum):
             sub = my_grps[mi * micro_b:(mi + 1) * micro_b]
-            flat = [seq for grp in sub for seq in grp]
+            flat = [seq for seqs, _ in sub for seq in seqs]
+            sub_scores = [sc_list for _, sc_list in sub]
             idx, lengths = collate_seqs(flat, a.max_len, dev, dyn_pad=a.dyn_pad)
             with torch.amp.autocast('cuda', dtype=torch.float16, enabled=use_amp):
                 sc = model(idx, lengths).view(micro_b, G)
-                loss = F.cross_entropy(sc, torch.zeros(micro_b, dtype=torch.long, device=dev))
+                loss = compute_loss(sc, sub_scores, reduction='mean')
             step_loss_val += loss.item() / a.grad_accum
-            step_hit += int((sc.argmax(dim=1) == 0).sum().item())
+            if a.loss == 'ce':
+                step_hit += int((sc.argmax(dim=1) == 0).sum().item())
+            else:
+                preds = sc.argmax(dim=1).cpu().tolist()
+                step_hit += sum(int(rels[p] >= max(rels) - 1e-6) for p, rels in zip(preds, sub_scores))
             scaled = loss / (a.grad_accum * world)
             if scaler is not None:
                 scaler.scale(scaled).backward()
@@ -367,7 +419,7 @@ def main():
                 opt.param_groups[0]['lr'], el / done_steps, el / 60))
         if a.eval_every and step % a.eval_every == 0:
             vl, vr1, vmrr = evaluate()
-            say('step {} · val loss {:.4f} · R@1 {:.1%} · MRR {:.4f}'.format(step, vl, vr1, vmrr))
+            say('step {} · val loss {:.4f} · R@1 {:.1%} · {} {:.4f}'.format(step, vl, vr1, metric_name, vmrr))
             if vmrr > best_mrr:
                 best_mrr = vmrr
                 save('best.pt', vr1, vmrr, step)
@@ -390,8 +442,8 @@ def main():
         best_mrr = vmrr
         save('best.pt', vr1, vmrr, step)
     save('last.pt', vr1, vmrr, step, full=True)
-    say('끝 · step {} · val loss {:.4f} · R@1 {:.1%} · MRR {:.4f} (최고 {:.4f}) · {:.1f}분'.format(
-        step, vl, vr1, vmrr, best_mrr, (time.time() - t0) / 60))
+    say('끝 · step {} · val loss {:.4f} · R@1 {:.1%} · {} {:.4f} (최고 {:.4f}) · {:.1f}분'.format(
+        step, vl, vr1, metric_name, vmrr, best_mrr, (time.time() - t0) / 60))
     if ddp:
         import torch.distributed as dist
         dist.barrier()

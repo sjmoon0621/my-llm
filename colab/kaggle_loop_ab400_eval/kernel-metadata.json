@@ -1,0 +1,24 @@
+{
+ "id": "sjmoon0621/loop-ab-400m-eval",
+ "title": "loop-ab-400m-eval",
+ "code_file": "loop-ab-400m-eval.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": true,
+ "keywords": [
+  "gpu"
+ ],
+ "dataset_sources": [
+  "sjmoon0621/pub-bench-bare-data"
+ ],
+ "kernel_sources": [
+  "sjmoon0621/loop-ab-400m-4k",
+  "sjmoon0621/loop-ab-400m-core"
+ ],
+ "competition_sources": [],
+ "model_sources": [],
+ "machine_shape": "NvidiaTeslaT4"
+}

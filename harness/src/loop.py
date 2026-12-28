@@ -9,7 +9,7 @@ import time
 
 import _paths                                    # noqa: F401
 from gen import GenerationCancelled
-from tools import calc, clock, compress_passage, resolve_followup_query, route, wants_search
+from tools import calc, clock, compress_passage, looks_like_schedule_request, resolve_followup_query, route, wants_search
 
 
 TOOLS = ('calc', 'clock', 'search', 'memo', 'schedule')
@@ -38,7 +38,7 @@ class Session:
         self.rag_compress = 0          # 0이면 원문 문단 전체, >0이면 질문과 겹치는 상위 N문장만
         self.system_prompt = ''        # <|system|> 지원 체크포인트에서만 프롬프트 맨 앞에 붙인다
         self.keep_turns = 0
-        self.gen = dict(n=300, temp=0.7, top_k=50, rep=1.2)
+        self.gen = dict(n=300, temp=0.3, top_k=50, min_p=0.08, rep=1.2)
         self.mode = getattr(lm, 'tool_mode', None) or 'legacy'
         self._histories = {}           # conversation_id -> [(role, text)] (공개 호환 API)
         self._records = {}             # conversation_id -> [{user, assistant, tool?}]
@@ -180,7 +180,7 @@ class Session:
     @staticmethod
     def _greedy_args():
         """도구 판단과 호출은 늘 1순위 토큰 — 온도로 뽑으면 같은 질문에 도구를 불렀다 안 불렀다 한다."""
-        return dict(temp=1e-4, top_k=1, rep=1.0)
+        return dict(temp=1e-4, top_k=1, min_p=0.0, rep=1.0)
 
     def _hits_relevant(self, hits, rag_min):
         if not hits:
@@ -411,6 +411,23 @@ class Session:
             self._check_cancel(cancel_event)
             result = clock()
         elif name in ('memo', 'schedule'):
+            if name == 'schedule' and not looks_like_schedule_request(msg):
+                assisted = self._assist_search(msg, execution, cancel_event, records=records)
+                if assisted:
+                    q_arg, hits = assisted
+                    return self._answer_with_tool(records, msg, 'search', q_arg, hits,
+                                                  self._encode_call('search', q_arg), gen,
+                                                  {'backend': 'search-assist', 'label': 'search', 'blocked_tool': 'schedule'},
+                                                  system_text)
+                fb_state = {}
+                fb_first = list(self.lm.generate(base, n=1,
+                                                 stop={self.lm.special['end'], self.lm.special['eot'],
+                                                       self.lm.special['user'], self.lm.special['tool']},
+                                                 ban={self.lm.special['tool']},
+                                                 stop_state=fb_state, cancel_event=cancel_event,
+                                                 **self._greedy_args()))
+                fb_rem = (gen['n'] - len(fb_first)) if (fb_first and fb_state.get('exhausted') and gen['n'] > len(fb_first)) else 0
+                return records, base, None, None, None, {'label': 'none', 'backend': 'guard', 'blocked_tool': 'schedule'}, fb_first, fb_rem
             self._check_cancel(cancel_event)
             try:
                 result = self.organizer(name, arg)

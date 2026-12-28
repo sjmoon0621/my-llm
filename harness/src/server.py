@@ -21,7 +21,7 @@ from store import Store
 
 APP = os.path.join(_paths.BUNDLE, 'app', 'index.html')
 DEFAULTS = dict(rag_min=20.0, rag_k=2, rag_compress=3, search_assist=True, retriever='hybrid',
-                system_prompt='', keep_turns=0, temp=0.7, n=300, rep=1.2,
+                system_prompt='', keep_turns=0, temp=0.3, min_p=0.08, n=300, rep=1.2,
                 tools={'calc': True, 'clock': True, 'search': True, 'memo': True, 'schedule': True}, default_ckpt=None)
 S = dict(lm=None, sess=None, store=None, cfg=None, status='시작 중', load_error=None, loading=False,
          device='cpu', generation_lock=threading.Lock(), state_lock=threading.RLock(),
@@ -56,7 +56,9 @@ def _apply_settings(sess):
     wanted_n = int(settings.get('n', 300))
     actual_n = min(wanted_n, sess.lm.block - 2)
     sess.gen.update(n=actual_n,
-                    temp=float(settings.get('temp', 0.7)), rep=float(settings.get('rep', 1.2)))
+                    temp=float(settings.get('temp', DEFAULTS['temp'])),
+                    min_p=float(settings.get('min_p', DEFAULTS['min_p'])),
+                    rep=float(settings.get('rep', DEFAULTS['rep'])))
     if actual_n != wanted_n:
         S['store'].set_settings({'n': actual_n})
     wanted = settings.get('tools') or DEFAULTS['tools']
@@ -71,6 +73,7 @@ def _persist_session(sess):
                                   rag_compress=sess.rag_compress, search_assist=sess.search_assist,
                                   system_prompt=sess.system_prompt,
                                   keep_turns=sess.keep_turns, temp=sess.gen['temp'],
+                                  min_p=sess.gen['min_p'],
                                   n=sess.gen['n'], rep=sess.gen['rep'], tools=dict(sess.tools)))
 
 
@@ -101,7 +104,8 @@ def state():
                         search_assist=settings.get('search_assist', DEFAULTS['search_assist']),
                         system_prompt=settings.get('system_prompt', DEFAULTS['system_prompt']),
                         supports_system=False,
-                        keep_turns=settings.get('keep_turns', 0), temp=settings.get('temp', 0.7),
+                        keep_turns=settings.get('keep_turns', 0), temp=settings.get('temp', DEFAULTS['temp']),
+                        min_p=settings.get('min_p', DEFAULTS['min_p']),
                         n=settings.get('n', 300), rep=settings.get('rep', 1.2), top_k=50)
         return dict(commands.state(sess, lm, models_dir), **common)
 
@@ -360,7 +364,7 @@ class H(BaseHTTPRequestHandler):
     def _settings(self, values):
         if not isinstance(values, dict): raise ValueError('settings 객체가 필요하다')
         allowed = {'rag_min', 'rag_k', 'rag_compress', 'search_assist', 'retriever', 'system_prompt',
-                   'keep_turns', 'temp', 'n', 'rep', 'tools'}
+                   'keep_turns', 'temp', 'min_p', 'n', 'rep', 'tools'}
         out = {}
         if set(values) - allowed: raise ValueError('알 수 없는 설정이 있다')
         lm = S['lm']
@@ -379,6 +383,7 @@ class H(BaseHTTPRequestHandler):
             out['system_prompt'] = values['system_prompt'].strip()
         if 'keep_turns' in values: out['keep_turns'] = commands._integer(values['keep_turns'], '이력 턴 수', 0, 100)
         if 'temp' in values: out['temp'] = commands._finite(values['temp'], 'temperature', .05, 5)
+        if 'min_p' in values: out['min_p'] = commands._finite(values['min_p'], 'min_p', 0.0, 1.0)
         if 'n' in values: out['n'] = commands._integer(values['n'], '생성 토큰', 1, (lm.block - 2) if lm else 100000)
         if 'rep' in values: out['rep'] = commands._finite(values['rep'], '반복 페널티', 1, 5)
         if 'tools' in values:

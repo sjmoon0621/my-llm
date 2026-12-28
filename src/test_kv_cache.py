@@ -27,6 +27,10 @@ CFGS = [
     dict(n_layer=12, n_embd=256, n_head=8, block_size=512, vocab_size=5208, head_bias=False),
     dict(n_layer=4, n_embd=128, n_head=8, block_size=128, vocab_size=512,
          head_bias=False, n_kv_head=2),                         # GQA
+    dict(n_layer=6, n_embd=64, n_head=4, block_size=64, vocab_size=128, head_bias=False,
+         loop_start=2, loop_end=4, loop_repeats=3, loop_mode='core', loop_gate=False),   # B안 Core
+    dict(n_layer=6, n_embd=64, n_head=4, block_size=64, vocab_size=128, head_bias=False,
+         loop_start=1, loop_end=5, loop_repeats=2, loop_mode='local', loop_gate=True),   # A안 UpLoop
 ]
 
 
@@ -47,6 +51,9 @@ def logits_cached(m, idx, chunk):
 def check(cfg, label=""):
     torch.manual_seed(0)
     m = GPTv2(cfg, drop=0.0).eval()
+    if m.loop_gates is not None:
+        with torch.no_grad():
+            m.loop_gates.uniform_(-0.7, 0.7)          # 비영 게이트 경로까지 실검증
     B, T = 2, min(cfg['block_size'], 48)
     idx = torch.randint(0, cfg['vocab_size'], (B, T))
     with torch.no_grad():
@@ -102,7 +109,13 @@ if __name__ == '__main__':
         tuple(lg.shape), loss.item()))
 
     print("\n=== ② 캐시 유/무 동등성 ===")
-    ok = all([check(c) for c in CFGS[:2]] + [check(CFGS[2], "4층 128차원 GQA2")])
+    ok = all([
+        check(CFGS[0]),
+        check(CFGS[1]),
+        check(CFGS[2], "4층 128차원 GQA2"),
+        check(CFGS[3], "6층 Core(2×3=10L)"),
+        check(CFGS[4], "6층 UpLoop(4×2=10L)"),
+    ])
 
     print("\n=== ③ 검사의 민감도 ===")
     ok &= sensitivity()

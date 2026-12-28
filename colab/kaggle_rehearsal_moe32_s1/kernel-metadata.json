@@ -1,0 +1,22 @@
+{
+  "id": "sjmoon0621/rehearsal-moe32-75m-s1",
+  "title": "rehearsal-moe32-75m-s1",
+  "code_file": "rehearsal-moe32-75m-s1.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [
+    "gpu"
+  ],
+  "dataset_sources": [
+    "sjmoon0621/my-llm-v5",
+    "sjmoon0621/sft-v2-75m"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": [],
+  "machine_shape": "NvidiaTeslaT4"
+}

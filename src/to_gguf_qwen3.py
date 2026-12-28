@@ -163,6 +163,7 @@ def main():
 
     ck = torch.load(a.ckpt, map_location='cpu', weights_only=False)
     cfg, sd, sp = ck['cfg'], ck['model'], ck.get('special') or {}
+    sd = {k: (v.float() if v.is_floating_point() else v) for k, v in sd.items()}
     assert cfg.get('arch') == 'v2' and cfg.get('qk_norm'), 'QK-Norm v2 체크포인트용 (아니면 to_gguf_v2.py)'
     m = ck['tokenizer']
     tok = BPE([tuple(x) for x in m['merges']], list(m['vocab']))

@@ -74,7 +74,7 @@ const ids = [
   'modelInfo', 'modelStatus', 'modelList', 'convs', 'context', 'nav', 'newChat',
   'navButton', 'modelsButton', 'infoButton', 'modelsDrawer', 'infoDrawer',
   'pickFolder', 'saveFolder', 'rescanModels', 'slash', 'palette', 'chatForm',
-  'ragMin', 'ragK', 'keepTurns', 'temperature', 'maxTokens', 'repeatPenalty', 'conversationSearch',
+  'ragMin', 'ragK', 'keepTurns', 'temperature', 'minP', 'maxTokens', 'repeatPenalty', 'conversationSearch',
 ];
 const elements = new Map(ids.map(id => ['#' + id, new Element(
   id === 'query' ? 'textarea' : id === 'modelSelect' ? 'select' : id === 'chatForm' ? 'form' : 'div'
@@ -86,7 +86,7 @@ const tools = ['calc', 'clock', 'search'].map(name => {
 });
 const settings = [
   ['ragMin', 'rag_min'], ['ragK', 'rag_k'], ['keepTurns', 'keep_turns'],
-  ['temperature', 'temp'], ['maxTokens', 'n'], ['repeatPenalty', 'rep'],
+  ['temperature', 'temp'], ['minP', 'min_p'], ['maxTokens', 'n'], ['repeatPenalty', 'rep'],
 ].map(([id, setting]) => {
   const element = elements.get('#' + id);
   element.dataset.setting = setting;
@@ -119,7 +119,7 @@ const readyState = {
     ['help','','명령 목록'],['new','','새 대화'],['resume','','대화 열기'],['rename','','이름 변경'],
     ['export','','내보내기'],['context','','입력과 토큰'],['model','','모델 선택'],['clear','','내용 지우기']],
   tools: {calc: true, clock: true, search: false}, rag_min: 25, rag_k: 1,
-  keep_turns: 1, block: 1024, temp: .7, n: 12, rep: 1.2,
+  keep_turns: 1, block: 1024, temp: .3, min_p: .08, n: 12, rep: 1.2,
   models_dir: '/models', index_dir: '/index', default_ckpt: '/models/review/best.pt',
 };
 const server = {

@@ -1,0 +1,21 @@
+{
+ "id": "sjmoon0621/cpt-400m-uploop-local-1b",
+ "title": "cpt-400m-uploop-local-1b",
+ "code_file": "cpt-400m-uploop-local-1b.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": false,
+ "enable_tpu": true,
+ "enable_internet": true,
+ "dataset_sources": [
+  "sjmoon0621/my-llm-v6",
+  "sjmoon0621/run28-decay-p1"
+ ],
+ "kernel_sources": [
+  "sjmoon0621/cpt-400m-tpu-3way"
+ ],
+ "competition_sources": [],
+ "model_sources": [],
+ "machine_shape": "TpuV5E8"
+}

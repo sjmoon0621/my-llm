@@ -1,0 +1,17 @@
+{
+  "id": "sjmoon0621/pilot-moe-75m",
+  "title": "pilot-moe-75m",
+  "code_file": "pilot-moe-75m.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": ["gpu"],
+  "dataset_sources": [
+    "sjmoon0621/my-llm-v5",
+    "sjmoon0621/sft-v2-75m"
+  ],
+  "machine_shape": "NvidiaTeslaT4"
+}
