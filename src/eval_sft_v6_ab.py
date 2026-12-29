@@ -139,24 +139,81 @@ def score_holdout_item(row, pred_ans):
     return (len(ans) >= 10), 'mt_nonempty'
 
 
+def _apply_rep_pen(logits, recent_ids, rep_pen):
+    """Keskar 방식 반복 패널티: 최근 창 고유 토큰 id에 양수면 /, 0 이하이면 * 적용."""
+    if rep_pen == 1.0 or not recent_ids:
+        return logits
+    uniq = sorted(set(recent_ids))
+    idx = torch.tensor(uniq, dtype=torch.long, device=logits.device)
+    vals = logits[idx]
+    out = logits.clone()
+    out[idx] = torch.where(vals > 0, vals / rep_pen, vals * rep_pen)
+    return out
+
+
+def _sample_top_p(logits, temperature, top_p, generator):
+    scaled = logits / temperature
+    probs = torch.softmax(scaled, dim=-1)
+    if 0.0 < top_p < 1.0:
+        sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+        cum = torch.cumsum(sorted_probs, dim=-1)
+        remove = cum - sorted_probs > top_p
+        sorted_probs = sorted_probs.masked_fill(remove, 0.0)
+        denom = sorted_probs.sum()
+        if denom > 0:
+            sorted_probs = sorted_probs / denom
+            choice = torch.multinomial(sorted_probs, num_samples=1, generator=generator)
+            return int(sorted_idx[choice].item())
+    return int(torch.multinomial(probs, num_samples=1, generator=generator).item())
+
+
+@torch.no_grad()
+def generate_decode(model, tok, prompt_ids, max_new_tokens, block_size, device,
+                    forbid_first_id=None, stop_ids=(),
+                    temperature=0.0, top_p=1.0, rep_pen=1.0, rep_window=128, seed=42):
+    """KV 캐시 기반 디코더 (greedy / 반복 패널티 / top-p 샘플링, block_size 한도 안전)."""
+    if not prompt_ids or max_new_tokens <= 0:
+        return []
+    prompt = list(prompt_ids[-(block_size - 1):]) if block_size > 1 else []
+    if not prompt:
+        return []
+    gen = torch.Generator(device='cpu')
+    gen.manual_seed(seed)
+    caches = model.empty_cache()
+    x = torch.tensor([prompt], dtype=torch.long, device=device)
+    logits, caches = model(x, caches=caches, pos=0)
+    pos = len(prompt)
+    out = []
+    for step in range(max_new_tokens):
+        next_logits = logits[0, -1, :].float()
+        if rep_pen != 1.0 and out:
+            next_logits = _apply_rep_pen(next_logits, out[-rep_window:], rep_pen)
+        if step == 0 and forbid_first_id is not None:
+            next_logits = next_logits.clone()
+            next_logits[forbid_first_id] = -float('inf')
+        if temperature <= 0.0:
+            nxt = int(torch.argmax(next_logits).item())
+        else:
+            nxt = _sample_top_p(next_logits.cpu(), temperature, top_p, gen)
+        out.append(nxt)
+        if nxt in stop_ids or pos >= block_size:
+            break
+        if step + 1 < max_new_tokens:
+            x_step = torch.tensor([[nxt]], dtype=torch.long, device=device)
+            logits, caches = model(x_step, caches=caches, pos=pos)
+            pos += 1
+    return out
+
+
 @torch.no_grad()
 def generate_greedy(model, tok, prompt_ids, max_new_tokens, block_size, device,
                     forbid_first_id=None, stop_ids=()):
-    """KV 미사용/단순 안전 greedy 디코더 (평가 재현성 보장, T4/CPU 호환)."""
-    ids = list(prompt_ids[-block_size:])
-    out = []
-    for step in range(max_new_tokens):
-        x = torch.tensor([ids[-block_size:]], dtype=torch.long, device=device)
-        logits, _ = model(x)
-        next_logits = logits[0, -1, :].float()
-        if step == 0 and forbid_first_id is not None:
-            next_logits[forbid_first_id] = -float('inf')
-        nxt = int(torch.argmax(next_logits).item())
-        ids.append(nxt)
-        out.append(nxt)
-        if nxt in stop_ids:
-            break
-    return out
+    """KV 캐시 기반 greedy 디코더 (비캐시 출력과 동일, block_size 한도 안전)."""
+    return generate_decode(
+        model, tok, prompt_ids, max_new_tokens, block_size, device,
+        forbid_first_id=forbid_first_id, stop_ids=stop_ids,
+        temperature=0.0, top_p=1.0, rep_pen=1.0,
+    )
 
 
 def build_prompt_ids(row, tok, special, mode):
@@ -174,6 +231,28 @@ def build_prompt_ids(row, tok, special, mode):
     else:
         q_txt = row.get('question', '')
     ids += [special['user']] + tok.encode(q_txt) + [special['assistant']]
+
+    # b3_bridge: train_sft._encode_bridge_steps와 동일한 토큰 경계로 도구 호출·결과 프리필
+    steps = row.get('steps')
+    if (
+        row.get('bucket') == 'b3_bridge'
+        and isinstance(steps, list)
+        and steps
+        and all(isinstance(s, dict) and 'call' in s for s in steps)
+        and all(k in special for k in ('tool', 'result', 'end'))
+    ):
+        for i, st in enumerate(steps):
+            call_s = (st.get('call') or '').strip()
+            res_s = str(st.get('result') or '')
+            name, _, arg = call_s.partition(' ')
+            nm = tok.encode(name)
+            ar = (tok.encode(' ' + arg) if arg else []) + [special['end']]
+            res = tok.encode(res_s)
+            ids += [special['tool']] + nm + ar + [special['result']] + res + [special['end']]
+            th = (st.get('think') or '').strip()
+            if i < len(steps) - 1 and mode != 'legacy' and 'think' in special and th:
+                ids += [special['think']] + tok.encode('\n' + th + '\n') + [special['end']]
+
     if mode == 'force_off' and 'think' in special and 'end' in special:
         ids += [special['think'], special['end']]
     elif mode == 'force_on' and 'think' in special:
@@ -187,6 +266,11 @@ def main():
     ap.add_argument('--eval-file', required=True)
     ap.add_argument('--mode', default='', choices=('', 'legacy', 'auto', 'force_off', 'force_on'))
     ap.add_argument('--max-new-tokens', type=int, default=256)
+    ap.add_argument('--rep-pen', type=float, default=1.0)
+    ap.add_argument('--rep-window', type=int, default=128)
+    ap.add_argument('--temperature', type=float, default=0.0)
+    ap.add_argument('--top-p', type=float, default=1.0)
+    ap.add_argument('--seed', type=int, default=42)
     ap.add_argument('--limit', type=int, default=0)
     ap.add_argument('--device', default='auto', choices=('auto', 'cuda', 'mps', 'cpu'))
     ap.add_argument('--out', default='')
@@ -209,13 +293,19 @@ def main():
         rows = rows[:args.limit]
 
     t0 = time.time()
-    by_bucket = collections.defaultdict(lambda: {'n': 0, 'ok': 0, 'th_on': 0, 'th_off': 0, 'th_chars': 0})
+    by_bucket = collections.defaultdict(lambda: {'n': 0, 'ok': 0, 'th_on': 0, 'th_off': 0, 'th_closed': 0, 'th_chars': 0})
+    fail_classes = collections.Counter()
     details = []
-    for r in rows:
+    for idx, r in enumerate(rows):
         p_ids = build_prompt_ids(r, tok, special, mode)
         forbid = special.get('end') if mode == 'force_on' else None
-        gen_ids = generate_greedy(model, tok, p_ids, args.max_new_tokens, block_size, device,
-                                  forbid_first_id=forbid, stop_ids=(tok.eot_id,))
+        gen_ids = generate_decode(
+            model, tok, p_ids, args.max_new_tokens, block_size, device,
+            forbid_first_id=forbid, stop_ids=(tok.eot_id,),
+            temperature=args.temperature, top_p=args.top_p,
+            rep_pen=args.rep_pen, rep_window=args.rep_window,
+            seed=args.seed + idx,
+        )
         raw_txt = tok.decode(gen_ids)
         if mode == 'force_on':
             raw_txt = '<|think|>\n' + raw_txt
@@ -223,13 +313,26 @@ def main():
             raw_txt = raw_txt
         th_txt, ans_txt, had_th_tag = split_think_and_answer(raw_txt)
         th_triggered = bool(th_txt) if mode != 'force_off' else False
+        closed_think = ('<|end|>' in raw_txt) if (had_th_tag and mode != 'force_off') else False
         ok, why = score_holdout_item(r, ans_txt if (had_th_tag or mode == 'force_on') else raw_txt)
+        if ok:
+            fail_class = 'ok'
+        elif had_th_tag and mode != 'force_off' and not closed_think:
+            th_rep_fail = bool(th_triggered and repetition_penalty(th_txt)[0] < 0)
+            fail_class = 'unclosed_loop' if th_rep_fail else 'unclosed_trunc'
+        elif had_th_tag and mode != 'force_off' and closed_think and th_triggered:
+            fail_class = 'closed_wrong'
+        else:
+            fail_class = 'off_wrong'
+        fail_classes[fail_class] += 1
         st = by_bucket[r.get('bucket', '?')]
         st['n'] += 1
         st['ok'] += int(ok)
         if th_triggered:
             st['th_on'] += 1
             st['th_chars'] += len(th_txt)
+            if closed_think:
+                st['th_closed'] += 1
         else:
             st['th_off'] += 1
         details.append({
@@ -237,7 +340,9 @@ def main():
             'bucket': r.get('bucket'),
             'expect_think': bool(r.get('use_think', True)),
             'th_triggered': th_triggered,
+            'closed_think': closed_think,
             'ok': ok,
+            'fail_class': fail_class,
             'reason': why,
             'think_preview': th_txt[:120],
             'ans_preview': ans_txt[:120],
@@ -245,16 +350,29 @@ def main():
 
     tot_n = sum(v['n'] for v in by_bucket.values())
     tot_ok = sum(v['ok'] for v in by_bucket.values())
+    tot_th_on = sum(v['th_on'] for v in by_bucket.values())
+    tot_th_cl = sum(v['th_closed'] for v in by_bucket.values())
     exp_on = [d for d in details if d['expect_think']]
     exp_off = [d for d in details if not d['expect_think']]
     summary = {
         'ckpt': args.ckpt,
         'mode': mode,
+        'decode': {
+            'rep_pen': args.rep_pen,
+            'rep_window': args.rep_window,
+            'temperature': args.temperature,
+            'top_p': args.top_p,
+            'seed': args.seed,
+        },
         'total_n': tot_n,
         'total_ok': tot_ok,
         'pass_rate': round(tot_ok / max(1, tot_n), 4),
+        'think_on': tot_th_on,
+        'think_closed': tot_th_cl,
+        'think_close_rate_among_on': round(tot_th_cl / max(1, tot_th_on), 4) if tot_th_on else None,
         'think_rate_when_expected_on': round(sum(d['th_triggered'] for d in exp_on) / max(1, len(exp_on)), 4) if exp_on else None,
         'think_rate_when_expected_off': round(sum(d['th_triggered'] for d in exp_off) / max(1, len(exp_off)), 4) if exp_off else None,
+        'fail_classes': dict(fail_classes),
         'elapsed_s': round(time.time() - t0, 2),
         'by_bucket': {
             b: {
@@ -262,13 +380,14 @@ def main():
                 'ok': v['ok'],
                 'pass_rate': round(v['ok'] / max(1, v['n']), 4),
                 'think_on_rate': round(v['th_on'] / max(1, v['n']), 4),
+                'think_closed': v['th_closed'],
                 'avg_think_chars': round(v['th_chars'] / max(1, v['th_on']), 1) if v['th_on'] else 0.0,
             }
             for b, v in sorted(by_bucket.items())
         },
         'samples': details[:5],
     }
-    print(f"\n=== EVAL {os.path.basename(args.ckpt)} [mode={mode}] : {tot_ok}/{tot_n} ({summary['pass_rate']*100:.1f}%) in {summary['elapsed_s']:.1f}s ===")
+    print(f"\n=== EVAL {os.path.basename(args.ckpt)} [mode={mode}, rp={args.rep_pen}, T={args.temperature}] : {tot_ok}/{tot_n} ({summary['pass_rate']*100:.1f}%) | th_cl={tot_th_cl}/{tot_th_on} | fail={dict(fail_classes)} in {summary['elapsed_s']:.1f}s ===")
     for b, v in summary['by_bucket'].items():
         print(f"  {b:15s} | {v['ok']:3d}/{v['n']:3d} ({v['pass_rate']*100:5.1f}%) | think_on={v['think_on_rate']*100:5.1f}% (avg {v['avg_think_chars']:.0f}c)")
     if args.out:

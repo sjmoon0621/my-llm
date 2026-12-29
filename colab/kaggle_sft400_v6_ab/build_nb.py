@@ -66,7 +66,8 @@ CELL0_MD = r"""# 400M SFT v6 통제 A/B — `Whole-only` vs `Whole 70% + Process
 - **Arms:**
   - **Arm A:** `sft_v6_ab/arm_a_whole.jsonl` (`--think-mode off`)
   - **Arm B:** `sft_v6_ab/arm_b_process_cot.jsonl` (`--think-mode adaptive`)
-- **Eval:** Disjoint `eval_holdout.jsonl` (`Arm A legacy`, `Arm B auto`, `Arm B force_off`) → `/kaggle/working/ab_comparison.json`
+- **Eval:** Disjoint `eval_holdout.jsonl` (`Arm A legacy`, `Arm B auto`, `Arm B force_off`, `Arm B force_on`) → `/kaggle/working/ab_comparison.json`
+- **Artifacts:** Copies `best.pt` and `train.log` for both arms into `/kaggle/working/`
 """
 
 
@@ -113,7 +114,7 @@ for fname in (
 """
 
 
-CELL4_ARM_A = r"""import os, subprocess, sys
+CELL4_ARM_A = r"""import os, shutil, subprocess, sys
 os.chdir('/tmp/myllm_src')
 DL = '/tmp/sft_v6_ab_data'
 env = {**os.environ, 'PYTORCH_CUDA_ALLOC_CONF': 'expandable_segments:True', 'PYTHONUNBUFFERED': '1'}
@@ -135,10 +136,17 @@ cmd_a = [
 ]
 print('=== Arm A: Whole-only ===', flush=True)
 subprocess.run(cmd_a, env=env, check=True)
+for src, dst in (
+    ('runs/sft_v6_ab_arm_a_whole/best.pt', '/kaggle/working/arm_a_whole_best.pt'),
+    ('runs/sft_v6_ab_arm_a_whole/train.log', '/kaggle/working/arm_a_whole_train.log'),
+):
+    if os.path.isfile(src):
+        shutil.copy2(src, dst)
+        print('SAVED:', dst, os.path.getsize(dst) / 1e6, 'MB', flush=True)
 """
 
 
-CELL5_ARM_B = r"""import os, subprocess, sys
+CELL5_ARM_B = r"""import os, shutil, subprocess, sys
 os.chdir('/tmp/myllm_src')
 DL = '/tmp/sft_v6_ab_data'
 env = {**os.environ, 'PYTORCH_CUDA_ALLOC_CONF': 'expandable_segments:True', 'PYTHONUNBUFFERED': '1'}
@@ -160,6 +168,13 @@ cmd_b = [
 ]
 print('=== Arm B: Whole + Process/CoT (Adaptive <|think|>) ===', flush=True)
 subprocess.run(cmd_b, env=env, check=True)
+for src, dst in (
+    ('runs/sft_v6_ab_arm_b_process_cot/best.pt', '/kaggle/working/arm_b_process_cot_best.pt'),
+    ('runs/sft_v6_ab_arm_b_process_cot/train.log', '/kaggle/working/arm_b_process_cot_train.log'),
+):
+    if os.path.isfile(src):
+        shutil.copy2(src, dst)
+        print('SAVED:', dst, os.path.getsize(dst) / 1e6, 'MB', flush=True)
 """
 
 
@@ -172,6 +187,7 @@ runs = [
     ('arm_a_legacy', 'runs/sft_v6_ab_arm_a_whole/best.pt', 'legacy'),
     ('arm_b_auto', 'runs/sft_v6_ab_arm_b_process_cot/best.pt', 'auto'),
     ('arm_b_force_off', 'runs/sft_v6_ab_arm_b_process_cot/best.pt', 'force_off'),
+    ('arm_b_force_on', 'runs/sft_v6_ab_arm_b_process_cot/best.pt', 'force_on'),
 ]
 results = {}
 for tag, ckpt, mode in runs:

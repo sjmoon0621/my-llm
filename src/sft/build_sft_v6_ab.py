@@ -88,12 +88,33 @@ def normalize_process_row(r):
     return out
 
 
-def sample_v5_1(rng, total_n):
-    """data/sft/v5_1/*.jsonl에서 파일별 비율을 보존해 total_n건을 결정적으로 샘플링한다."""
+def sample_v5_1(rng, total_n, helium_v5_dir=''):
+    """data/sft/v5_1/*.jsonl에서 파일별 비율을 보존해 total_n건을 결정적으로 샘플링한다.
+
+    helium_v5_dir 지정 시 파일명 stem별로 clean_final → clean_tone → clean 순으로 우선 사용한다.
+    """
     paths = sorted(glob.glob(os.path.join(V5_1_DIR, '*.jsonl')))
     if not paths:
         raise FileNotFoundError(f'sft_v5_1 파일이 없습니다: {V5_1_DIR}')
-    by_file = {os.path.basename(p): load_jsonl(p) for p in paths}
+    by_file = {}
+    v5_sources = {}
+    for p in paths:
+        fn = os.path.basename(p)
+        stem = fn.replace('.jsonl', '')
+        chosen = p
+        if helium_v5_dir:
+            for cand in ('clean_final.jsonl', 'clean_tone.jsonl', 'clean.jsonl'):
+                cp = os.path.join(helium_v5_dir, stem, cand)
+                if os.path.isfile(cp):
+                    chosen = cp
+                    break
+        rows = load_jsonl(chosen)
+        by_file[fn] = rows
+        v5_sources[stem] = {
+            'path': os.path.relpath(chosen, ROOT),
+            'helium': (chosen != p),
+            'rows': len(rows),
+        }
     pool_total = sum(len(v) for v in by_file.values())
     if total_n <= 0 or total_n >= pool_total:
         all_rows = []
@@ -103,7 +124,7 @@ def sample_v5_1(rng, total_n):
                 x.setdefault('source', fn.replace('.jsonl', ''))
                 all_rows.append(x)
         rng.shuffle(all_rows)
-        return all_rows
+        return all_rows, v5_sources
 
     out = []
     for fn, rows in by_file.items():
@@ -117,7 +138,7 @@ def sample_v5_1(rng, total_n):
             x.setdefault('source', fn.replace('.jsonl', ''))
             out.append(x)
     rng.shuffle(out)
-    return out[:total_n]
+    return out[:total_n], v5_sources
 
 
 def sample_process_stratified(by_bucket, target_n, rng):
@@ -175,6 +196,8 @@ def main():
     ap.add_argument('--pilot', action='store_true', help='data/sft_v6_process/pilot 기반 소규모 검증 조립')
     ap.add_argument('--full', action='store_true', help='data/sft_v6_process/full 기반 정식 조립')
     ap.add_argument('--proc-dir', default='', help='직접 지정 시 우선')
+    ap.add_argument('--helium-proc-dir', default='', help='지정 시 {dir}/{bucket}/clean.jsonl 우선 사용')
+    ap.add_argument('--helium-v5-dir', default='', help='지정 시 {dir}/{stem}/clean_final|clean_tone|clean.jsonl 우선 사용')
     ap.add_argument('--out-dir', default='')
     ap.add_argument('--mode', choices=('ab', 'full_v6'), default='ab')
     ap.add_argument('--total-n', type=int, default=0, help='A/B Arm별 목표 건수 (0: pilot=240, full=24000)')
@@ -185,7 +208,14 @@ def main():
     args = ap.parse_args()
 
     is_pilot = args.pilot or not args.full
-    proc_dir = args.proc_dir or os.path.join(ROOT, 'data', 'sft_v6_process', 'pilot' if is_pilot else 'full')
+    if args.proc_dir:
+        proc_dir = args.proc_dir
+    elif is_pilot:
+        proc_dir = os.path.join(ROOT, 'data', 'sft_v6_process', 'pilot')
+    else:
+        cand_full = os.path.join(ROOT, 'data', 'sft_v6_process', 'full')
+        cand_v2 = os.path.join(ROOT, 'data', 'sft_v6_process', 'full_v2')
+        proc_dir = cand_full if os.path.isdir(cand_full) else cand_v2
     out_dir = args.out_dir or os.path.join(ROOT, 'data', 'sft', 'v6_ab_pilot' if is_pilot else 'v6_ab')
     total_n = args.total_n or (240 if is_pilot else 24000)
     holdout_k = args.holdout_per_bucket or (4 if is_pilot else 50)
@@ -195,23 +225,39 @@ def main():
     holdout = []
     train_by_bucket = {}
     holdout_keys = set()
+    proc_sources = {}
     for b in BUCKETS:
-        raw = load_jsonl(os.path.join(proc_dir, f'{b}.jsonl'))
+        fallback_p = os.path.join(proc_dir, f'{b}.jsonl')
+        chosen_p = fallback_p
+        if args.helium_proc_dir:
+            hp = os.path.join(args.helium_proc_dir, b, 'clean.jsonl')
+            if os.path.isfile(hp):
+                chosen_p = hp
+        raw = load_jsonl(chosen_p)
+        proc_sources[b] = {
+            'path': os.path.relpath(chosen_p, ROOT),
+            'helium': (chosen_p != fallback_p),
+            'rows': len(raw),
+        }
         rng.shuffle(raw)
         ho = raw[:min(holdout_k, max(1, len(raw) // 5))] if raw else []
-        tr = raw[len(ho):]
+        b_ho_keys = {r.get('src_key') for r in ho if r.get('src_key')}
+        tr = [r for r in raw[len(ho):] if not r.get('src_key') or r.get('src_key') not in b_ho_keys]
+        n_sib_drop = (len(raw) - len(ho)) - len(tr)
         for r in ho:
             holdout_keys.add(r.get('src_key'))
             holdout.append(r)
         train_by_bucket[b] = [normalize_process_row(r) for r in tr]
-        print(f'  bucket {b:15s}: 전체 {len(raw):5d} → holdout {len(ho):3d} / train {len(tr):5d}')
+        tag = 'helium' if chosen_p != fallback_p else 'raw'
+        extra = f' (sib_excl={n_sib_drop})' if n_sib_drop else ''
+        print(f'  bucket {b:15s} [{tag:6s}]: 전체 {len(raw):5d} → holdout {len(ho):3d} / train {len(tr):5d}{extra}')
 
     # 홀드아웃에 간단한 일상 대화(think OFF 확인용) 태그가 b4에 포함됨
     write_jsonl(os.path.join(out_dir, 'eval_holdout.jsonl'), holdout)
     tok = BPE.load(TOKENIZER_PATH)
 
     if args.mode == 'full_v6':
-        whole_all = sample_v5_1(rng, 0)
+        whole_all, v5_sources = sample_v5_1(rng, 0, helium_v5_dir=args.helium_v5_dir)
         proc_all = [r for rows in train_by_bucket.values() for r in rows]
         # 누수 안전 검증
         assert not any(r.get('src_key') in holdout_keys for r in proc_all if r.get('src_key'))
@@ -219,11 +265,22 @@ def main():
         rng.shuffle(merged)
         write_jsonl(os.path.join(out_dir, 'sft_v6_full.jsonl'), merged)
         stats_full = verify_build('sft_v6_full', merged, tok, args.block_size, 'adaptive')
-        manifest = {'mode': 'full_v6', 'proc_dir': proc_dir, 'holdout': len(holdout), 'whole': len(whole_all), 'process': len(proc_all), 'verify': stats_full}
+        manifest = {
+            'mode': 'full_v6',
+            'proc_dir': proc_dir,
+            'helium_proc_dir': args.helium_proc_dir,
+            'helium_v5_dir': args.helium_v5_dir,
+            'proc_sources': proc_sources,
+            'v5_sources': v5_sources,
+            'holdout': len(holdout),
+            'whole': len(whole_all),
+            'process': len(proc_all),
+            'verify': stats_full,
+        }
     else:
         n_proc = int(round(total_n * args.process_ratio))
         n_whole_b = total_n - n_proc
-        arm_a = sample_v5_1(rng, total_n)
+        arm_a, v5_sources = sample_v5_1(rng, total_n, helium_v5_dir=args.helium_v5_dir)
         arm_b_whole = arm_a[:n_whole_b]
         arm_b_proc = sample_process_stratified(train_by_bucket, n_proc, rng)
         assert not any(r.get('src_key') in holdout_keys for r in arm_b_proc if r.get('src_key'))
@@ -238,6 +295,10 @@ def main():
         manifest = {
             'mode': 'ab',
             'proc_dir': proc_dir,
+            'helium_proc_dir': args.helium_proc_dir,
+            'helium_v5_dir': args.helium_v5_dir,
+            'proc_sources': proc_sources,
+            'v5_sources': v5_sources,
             'total_n': total_n,
             'process_ratio': args.process_ratio,
             'holdout': len(holdout),
