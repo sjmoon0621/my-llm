@@ -21,7 +21,7 @@ from store import Store
 
 APP = os.path.join(_paths.BUNDLE, 'app', 'index.html')
 DEFAULTS = dict(rag_min=20.0, rag_k=2, rag_compress=3, search_assist=True, retriever='hybrid',
-                system_prompt='', keep_turns=0, temp=0.3, min_p=0.08, n=300, rep=1.2,
+                system_prompt='', think='auto', keep_turns=0, temp=0.3, min_p=0.08, n=300, rep=1.2,
                 tools={'calc': True, 'clock': True, 'search': True, 'memo': True, 'schedule': True}, default_ckpt=None)
 S = dict(lm=None, sess=None, store=None, cfg=None, status='시작 중', load_error=None, loading=False,
          device='cpu', generation_lock=threading.Lock(), state_lock=threading.RLock(),
@@ -52,6 +52,10 @@ def _apply_settings(sess):
     sess.rag_compress = int(settings.get('rag_compress', DEFAULTS['rag_compress']))
     sess.search_assist = bool(settings.get('search_assist', DEFAULTS['search_assist']))
     sess.system_prompt = str(settings.get('system_prompt', DEFAULTS['system_prompt']) or '')
+    wanted_think = str(settings.get('think', DEFAULTS['think']) or 'auto')
+    if wanted_think not in ('auto', 'on', 'off'):
+        wanted_think = 'auto'
+    sess.think = wanted_think if getattr(sess.lm, 'supports_think', False) else 'off'
     sess.keep_turns = int(settings.get('keep_turns', 0))
     wanted_n = int(settings.get('n', 300))
     actual_n = min(wanted_n, sess.lm.block - 2)
@@ -71,7 +75,7 @@ def _apply_settings(sess):
 def _persist_session(sess):
     S['store'].set_settings(dict(rag_min=sess.rag_min, rag_k=sess.rag_k,
                                   rag_compress=sess.rag_compress, search_assist=sess.search_assist,
-                                  system_prompt=sess.system_prompt,
+                                  system_prompt=sess.system_prompt, think=getattr(sess, 'think', 'off'),
                                   keep_turns=sess.keep_turns, temp=sess.gen['temp'],
                                   min_p=sess.gen['min_p'],
                                   n=sess.gen['n'], rep=sess.gen['rep'], tools=dict(sess.tools)))
@@ -104,6 +108,8 @@ def state():
                         search_assist=settings.get('search_assist', DEFAULTS['search_assist']),
                         system_prompt=settings.get('system_prompt', DEFAULTS['system_prompt']),
                         supports_system=False,
+                        think=settings.get('think', DEFAULTS['think']),
+                        supports_think=False,
                         keep_turns=settings.get('keep_turns', 0), temp=settings.get('temp', DEFAULTS['temp']),
                         min_p=settings.get('min_p', DEFAULTS['min_p']),
                         n=settings.get('n', 300), rep=settings.get('rep', 1.2), top_k=50)
@@ -364,7 +370,7 @@ class H(BaseHTTPRequestHandler):
     def _settings(self, values):
         if not isinstance(values, dict): raise ValueError('settings 객체가 필요하다')
         allowed = {'rag_min', 'rag_k', 'rag_compress', 'search_assist', 'retriever', 'system_prompt',
-                   'keep_turns', 'temp', 'min_p', 'n', 'rep', 'tools'}
+                   'think', 'keep_turns', 'temp', 'min_p', 'n', 'rep', 'tools'}
         out = {}
         if set(values) - allowed: raise ValueError('알 수 없는 설정이 있다')
         lm = S['lm']
@@ -381,6 +387,9 @@ class H(BaseHTTPRequestHandler):
             if not isinstance(values['system_prompt'], str): raise ValueError('system_prompt는 문자열이어야 한다')
             if len(values['system_prompt']) > 2000: raise ValueError('system 지침은 2,000자 이하여야 한다')
             out['system_prompt'] = values['system_prompt'].strip()
+        if 'think' in values:
+            if values['think'] not in ('auto', 'on', 'off'): raise ValueError('think 모드는 auto, on, off여야 한다')
+            out['think'] = values['think']
         if 'keep_turns' in values: out['keep_turns'] = commands._integer(values['keep_turns'], '이력 턴 수', 0, 100)
         if 'temp' in values: out['temp'] = commands._finite(values['temp'], 'temperature', .05, 5)
         if 'min_p' in values: out['min_p'] = commands._finite(values['min_p'], 'min_p', 0.0, 1.0)
@@ -519,7 +528,8 @@ class H(BaseHTTPRequestHandler):
                     sess, lm = S['sess'], S['lm']
                     execution = sess.execution_settings()
                 sess.set_history(cid, S['store'].context_records(cid)); S['store'].set_running(rid)
-                streamer = Streamer(lm); generator = sess.step(msg.strip(), cid, task['event'], execution)
+                streamer, think_streamer = Streamer(lm), Streamer(lm)
+                generator = sess.step(msg.strip(), cid, task['event'], execution)
                 for event in generator:
                     if event[0] == 'tool':
                         _, name, arg, result = event
@@ -530,6 +540,10 @@ class H(BaseHTTPRequestHandler):
                             S['store'].add_tool(rid, name, arg, result)
                             self.wfile.write(sse({'type':'tool','name':name,'arg':arg,'result':result}))
                     elif event[0] == 'prompt': self.wfile.write(sse({'type':'prompt','n':event[1]}))
+                    elif event[0] == 'think':
+                        tdelta = think_streamer.feed(event[1])
+                        if tdelta:
+                            self.wfile.write(sse({'type':'think','text':tdelta})); self.wfile.flush()
                     elif event[0] == 'token':
                         delta = streamer.feed(event[1])
                         if delta:
@@ -537,16 +551,20 @@ class H(BaseHTTPRequestHandler):
                             if len(text) - persisted_at >= 64 or time.monotonic() - last_persist >= .25:
                                 S['store'].update_text(rid, text); persisted_at, last_persist = len(text), time.monotonic()
                     elif event[0] == 'done':
-                        _, final_text, n, sec = event; tail = streamer.finish()
+                        _, final_text, n, sec = event
+                        ttail = think_streamer.finish()
+                        if ttail: self.wfile.write(sse({'type':'think','text':ttail}))
+                        tail = streamer.finish()
                         if tail: text += tail; self.wfile.write(sse({'type':'delta','text':tail}))
                         last = sess.last_for(cid)
                         meta = dict(prompt_tokens=last['prompt_tokens'], gen_tokens=n, sec=sec,
-                                    mode=last.get('mode'), decision=last.get('decision'), ckpt=last.get('ckpt'),
+                                    mode=last.get('mode'), think=last.get('think', ''),
+                                    decision=last.get('decision'), ckpt=last.get('ckpt'),
                                     ctx=commands.ctx(sess, lm, cid))
                         S['store'].finish_request(rid, 'completed', final_text, meta=meta)
                         self.wfile.write(sse(dict(type='done',request_id=rid,status='completed',n=n,sec=round(sec,2),
                                                  prompt_tokens=last['prompt_tokens'],mode=last.get('mode'),
-                                                 decision=last.get('decision'),ctx=meta['ctx']))); self.wfile.flush()
+                                                 think=meta['think'],decision=last.get('decision'),ctx=meta['ctx']))); self.wfile.flush()
             finally:
                 S['generation_lock'].release()
         except GenerationCancelled:

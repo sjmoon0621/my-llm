@@ -19,6 +19,7 @@ from torch.nn import functional as F
 
 import _paths                                    # noqa: F401
 from bpe import BPE
+from model_moe import GPTv2MoE
 from model_v2 import GPTv2
 
 
@@ -41,6 +42,18 @@ def checkpoint_tool_mode(ck, special, vocab_size):
     if len({special[key] for key in required}) != len(required):
         raise ValueError('도구 모델 특수 토큰 ID가 겹친다')
     return mode
+
+
+def checkpoint_think_mode(ck, special, vocab_size):
+    """체크포인트 think 규격을 검증한다. adaptive이면 <|think|>·<|end|> id가 유효하고 달라야 한다."""
+    if ck.get('think_mode') != 'adaptive':
+        return 'off'
+    tid, eid = special.get('think'), special.get('end')
+    if (isinstance(tid, int) and not isinstance(tid, bool) and 0 <= tid < vocab_size
+            and isinstance(eid, int) and not isinstance(eid, bool) and 0 <= eid < vocab_size
+            and tid != eid):
+        return 'adaptive'
+    return 'off'
 
 
 def _resolve_device(device):
@@ -75,8 +88,8 @@ class LM:
         if not isinstance(ck, dict) or not isinstance(ck.get('cfg'), dict) or not isinstance(ck.get('tokenizer'), dict):
             raise ValueError('체크포인트 metadata가 없다')
         meta, cfg = ck['tokenizer'], ck['cfg']
-        if meta.get('kind') != 'bpe' or cfg.get('arch') != 'v2':
-            raise ValueError('하네스는 arch v2 + BPE 체크포인트만 지원한다')
+        if meta.get('kind') != 'bpe' or cfg.get('arch') not in ('v2', 'v2_moe'):
+            raise ValueError('하네스는 arch v2/v2_moe + BPE 체크포인트만 지원한다')
         for key in ('n_layer', 'n_embd', 'n_head', 'block_size', 'vocab_size'):
             if not isinstance(cfg.get(key), int) or cfg[key] <= 0:
                 raise ValueError('잘못된 모델 설정: ' + key)
@@ -92,11 +105,25 @@ class LM:
         if len({special['user'], special['assistant'], special['eot']}) != 3:
             raise ValueError('user/assistant/eot 토큰 ID가 겹친다')
         tool_mode = checkpoint_tool_mode(ck, special, cfg['vocab_size'])
+        think_mode = checkpoint_think_mode(ck, special, cfg['vocab_size'])
         if not isinstance(ck.get('model'), dict):
             raise ValueError('모델 state_dict가 없다')
         self.tok = BPE([tuple(m) for m in meta['merges']], list(meta['vocab']))
-        self.model = GPTv2(cfg, drop=0.0)
-        self.model.load_state_dict(ck['model'])
+        if cfg.get('arch') == 'v2_moe':
+            sd = {
+                k: (v.float() if v.is_floating_point() else v)
+                for k, v in ck['model'].items()
+                if not k.startswith('mtp.')
+            }
+            m_cfg = dict(cfg)
+            m_cfg['use_mtp'] = False
+            m_cfg['mtp_weight'] = 0.0
+            m_cfg['use_static_capacity'] = False
+            self.model = GPTv2MoE(m_cfg, drop=0.0, init_weights=False)
+            self.model.load_state_dict(sd, strict=True)
+        else:
+            self.model = GPTv2(cfg, drop=0.0)
+            self.model.load_state_dict(ck['model'])
         del ck
         self.model = self.model.to(dev)
         self.model.eval()
@@ -104,6 +131,7 @@ class LM:
         self.block = cfg['block_size']
         self.special = special
         self.tool_mode = tool_mode
+        self.think_mode = think_mode
         self.ban = self.tok.unk_ids
         self.n_params = sum(p.numel() for p in self.model.parameters())
         self.name = _ckpt_name(ckpt)
@@ -114,6 +142,14 @@ class LM:
     def supports_system(self):
         v = self.special.get('system')
         return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < self.cfg['vocab_size']
+
+    @property
+    def supports_think(self):
+        tid, eid = self.special.get('think'), self.special.get('end')
+        vs = self.cfg['vocab_size']
+        return (isinstance(tid, int) and not isinstance(tid, bool) and 0 <= tid < vs
+                and isinstance(eid, int) and not isinstance(eid, bool) and 0 <= eid < vs
+                and tid != eid)
 
     def close(self):
         self._kv_ids = []
@@ -186,7 +222,8 @@ class LM:
 
     @torch.no_grad()
     def generate(self, ids, n=300, temp=0.7, top_k=50, rep=1.2, stop=None, allow=None,
-                 cancel_event=None, stop_state=None, seed_gen=None, min_p=0.0, ban=None):
+                 cancel_event=None, stop_state=None, seed_gen=None, min_p=0.0, ban=None,
+                 rep_exempt=None):
         """ids(프롬프트)에 이어 최대 n토큰. 토큰 id를 하나씩 yield. stop 토큰은 내보내지 않는다.
 
         allow: 이 호출 동안 허용할 토큰 id 집합 (None이면 전부). 문법 제약용.
@@ -215,9 +252,13 @@ class LM:
                 raise GenerationCancelled()
             lg = self._step(st, cur)
             if gen and rep != 1.0:
-                seen = torch.tensor(list(set(gen)), dtype=torch.long, device=lg.device)
-                vals = lg[seen]
-                lg[seen] = torch.where(vals < 0, vals * rep, vals / rep)
+                seen_set = set(gen)
+                if rep_exempt:
+                    seen_set.difference_update(rep_exempt)
+                if seen_set:
+                    seen = torch.tensor(list(seen_set), dtype=torch.long, device=lg.device)
+                    vals = lg[seen]
+                    lg[seen] = torch.where(vals < 0, vals * rep, vals / rep)
             lg = lg / max(1e-6, temp)
             if ban_ids:
                 lg[ban_ids] = float('-inf')
@@ -266,6 +307,7 @@ class GGUFLM(LM):
             if not isinstance(special.get(key), int) or not 0 <= special[key] < cfg['vocab_size']:
                 raise ValueError('필수 특수 토큰이 없거나 범위를 벗어났다: ' + key)
         self.tool_mode = checkpoint_tool_mode(meta, special, cfg['vocab_size'])
+        self.think_mode = checkpoint_think_mode(meta, special, cfg['vocab_size'])
         import llama_cpp
         self._api = llama_cpp
         self.llama = llama_cpp.Llama(ckpt, n_ctx=cfg['block_size'], n_gpu_layers=-1 if device == 'mps' else 0,

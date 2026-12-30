@@ -56,13 +56,26 @@ def show_tool(name, arg, result):
 
 def stream(sess, msg, lm):
     st = Streamer(lm)
+    think_st = Streamer(lm)
+    in_think = False
     sys.stdout.write('  ')
     for ev in sess.step(msg):
         if ev[0] == 'tool':
             show_tool(*ev[1:]); sys.stdout.write('  ')
+        elif ev[0] == 'think':
+            if not in_think:
+                sys.stdout.write(DIM + '💭 ')
+                in_think = True
+            sys.stdout.write(think_st.feed(ev[1])); sys.stdout.flush()
         elif ev[0] == 'token':
+            if in_think:
+                sys.stdout.write(think_st.finish().rstrip() + RST + '\n  ')
+                in_think = False
             sys.stdout.write(st.feed(ev[1])); sys.stdout.flush()
         elif ev[0] == 'done':
+            if in_think:
+                sys.stdout.write(think_st.finish().rstrip() + RST + '\n  ')
+                in_think = False
             _, text, n, sec = ev
             sys.stdout.write(st.finish().rstrip() + '\n')
             print(DIM + '  ({}토큰 · {:.1f}s · {:.0f} tok/s · 프롬프트 {}토큰)'.format(

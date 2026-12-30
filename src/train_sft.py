@@ -52,6 +52,7 @@ from bpe import BPE                                            # noqa: E402
 from progress import Progress                                  # noqa: E402
 from train_gpt import GPT                                      # noqa: E402
 from model_v2 import GPTv2                                     # noqa: E402
+from model_moe import GPTv2MoE                                 # noqa: E402
 
 USER, ASSIST = "<|user|>", "<|assistant|>"
 TOOL, RESULT, END = "<|tool|>", "<|result|>", "<|end|>"          # 도구 SFT (notes/24 §5, harness/TOOL_FORMAT.md)
@@ -547,19 +548,33 @@ def main():
     if device.startswith('cuda'):
         torch.backends.cuda.matmul.allow_tf32 = True
         print("CUDA: {} · AMP {}".format(torch.cuda.get_device_name(0), 'fp16' if use_amp else 'off'))
-    OUT = 'runs/{}'.format(a.run)
+    OUT = a.run if os.path.isabs(a.run) else 'runs/{}'.format(a.run)
     os.makedirs(OUT, exist_ok=True)
 
     # ── 사전학습 모델
     print("사전학습 체크포인트 로딩: {}".format(a.init))
-    ck = torch.load(a.init, map_location=device, weights_only=False)
+    ck = torch.load(a.init, map_location='cpu', weights_only=False)
     meta = ck['tokenizer']
     tok = BPE([tuple(m) for m in meta['merges']], list(meta['vocab']))
     cpt = ck.get('chars_per_token', 1.0)
     arch = ck['cfg'].get('arch', 'v1')      # 구 체크포인트(run 01~09)엔 키가 없다
-    Model = GPTv2 if arch == 'v2' else GPT
-    model = Model(ck['cfg'], drop=a.dropout).to(device)
-    model.load_state_dict(ck['model'])
+    if arch == 'v2_moe':
+        m_cfg = dict(ck['cfg'])
+        m_cfg['use_mtp'] = False
+        m_cfg['mtp_weight'] = 0.0
+        m_cfg['use_static_capacity'] = False
+        model = GPTv2MoE(m_cfg, drop=a.dropout, init_weights=False).to(device)
+        sd = {
+            k: (v.float() if v.is_floating_point() else v)
+            for k, v in ck['model'].items()
+            if not k.startswith('mtp.')
+        }
+        model.load_state_dict(sd, strict=True)
+        del sd
+    else:
+        Model = GPTv2 if arch == 'v2' else GPT
+        model = Model(ck['cfg'], drop=a.dropout).to(device)
+        model.load_state_dict(ck['model'])
     print("  [{}] {:.2f}M · vocab {:,} · block {} · val {:.4f}".format(
         arch, sum(q.numel() for q in model.parameters()) / 1e6,
         ck['cfg']['vocab_size'], ck['cfg']['block_size'], ck.get('val', float('nan'))))
@@ -653,7 +668,7 @@ def main():
     # ── 확장 ②: 위치
     old_T = ck['cfg']['block_size']
     if a.block_size > old_T:
-        if arch == 'v2':
+        if arch in ('v2', 'v2_moe'):
             model.grow_positions(a.block_size)      # RoPE — 주파수 재계산
             print("  RoPE 문맥 {} -> {}  (새 파라미터 0개)".format(old_T, a.block_size))
         else:
@@ -664,6 +679,10 @@ def main():
     cfg['vocab_size'] = len(tok.vocab)
     cfg['block_size'] = a.block_size
     cfg['arch'] = arch
+    if arch == 'v2_moe':
+        cfg['use_mtp'] = False
+        cfg['mtp_weight'] = 0.0
+        cfg['use_static_capacity'] = False
     n_params = sum(q.numel() for q in model.parameters())
 
     # ── 데이터
@@ -756,8 +775,8 @@ def main():
                 torch.from_numpy(Y[ix].astype(np.int64)).to(device))
 
     if a.grad_ckpt:     # 11-23 400M·문맥 4096: 블록 활성값을 저장하지 않고 역전파 때 다시 계산(메모리↓, 시간 약 30%↑)
-        if arch == 'v2':
-            model.grad_ckpt = True      # model_v2 내장 체크포인팅 (loop_cfg / scale 게이트 지원)
+        if arch in ('v2', 'v2_moe'):
+            model.grad_ckpt = True      # model_v2 / model_moe 내장 체크포인팅
         else:
             from torch.utils.checkpoint import checkpoint
             for blk in model.blocks:
@@ -777,15 +796,23 @@ def main():
     def loss_on(xb, yb, m=None):
         with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=use_amp):
             logits, _ = (m or model)(xb)
-        return F.cross_entropy(logits.float().view(-1, logits.size(-1)),
-                               yb.view(-1), ignore_index=IGNORE)
+        ce = F.cross_entropy(logits.float().view(-1, logits.size(-1)),
+                             yb.view(-1), ignore_index=IGNORE)
+        if arch == 'v2_moe' and model.training:
+            if model.router_z_loss_coef > 0:
+                ce = ce + model.router_z_loss_coef * model._mean_router_z_loss()
+            if model.aux_loss_coef > 0:
+                ce = ce + model.aux_loss_coef * model._sum_aux_loss()
+        return ce
 
     gate_params = [q for n, q in model.named_parameters() if 'loop_gates' in n] if a.gate_lr > 0 else []
     gate_ids = {id(q) for q in gate_params}
     decay = [q for n, q in model.named_parameters()
-             if id(q) not in gate_ids and q.dim() >= 2 and 'tok_emb' not in n]
+             if id(q) not in gate_ids and q.dim() >= 2 and 'tok_emb' not in n
+             and not (arch == 'v2_moe' and 'head' in n)]
     nodecay = [q for n, q in model.named_parameters()
-               if id(q) not in gate_ids and (q.dim() < 2 or 'tok_emb' in n)]   # Decision.md
+               if id(q) not in gate_ids and (q.dim() < 2 or 'tok_emb' in n
+                                             or (arch == 'v2_moe' and 'head' in n))]   # Decision.md
     param_groups = [
         {'params': decay, 'weight_decay': 0.1, 'lr_mult': 1.0},
         {'params': nodecay, 'weight_decay': 0.0, 'lr_mult': 1.0},
@@ -869,9 +896,17 @@ def main():
 
     PROBE = "빛의 속도는 얼마인가요?"
 
+    def _pack_half(sd):
+        return {
+            k: (v.half() if (v.is_floating_point() and not (
+                arch == 'v2_moe' and (k.endswith('router.weight') or k.endswith('expert_bias'))
+            )) else v)
+            for k, v in sd.items()
+        }
+
     def pack_weights():
         sd = model.state_dict()
-        return {k: v.half() for k, v in sd.items()} if a.save_fp16 else sd
+        return _pack_half(sd) if a.save_fp16 else sd
 
     def save_last(it):
         if a.no_save_last:
@@ -903,7 +938,7 @@ def main():
         if a.snap_every and it and it % a.snap_every == 0:
             # 체크포인트를 val 최저가 아니라 벤치마크·기출로 고르려고 중간 가중치를 남긴다(11-30).
             # fp16으로 저장(0.8GB) — Kaggle 출력 20GB 안에 last.pt(4.75GB)와 함께 들어가게.
-            torch.save({**base, 'model': {k: v.half() for k, v in model.state_dict().items()}, 'iter': it},
+            torch.save({**base, 'model': _pack_half(model.state_dict()), 'iter': it},
                        '{}/snap_{}.pt'.format(OUT, it))
         if bad:
             if bad >= a.patience:

@@ -27,6 +27,8 @@ from torch.nn import functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bpe import BPE                                            # noqa: E402
+from model_moe import GPTv2MoE                                 # noqa: E402
+from model_v2 import GPTv2                                     # noqa: E402
 from train_gpt import GPT, CharTok                             # noqa: E402
 
 DEFAULT_CKPT = 'runs/03_260901_pre-trained_5.8M/best.pt'
@@ -39,7 +41,7 @@ def load(path):
     run 01~02: {'stoi', 'itos', 'cfg'}       char-level
     run 03~ : {'tokenizer': {...}, 'cfg'}    BPE 또는 char
     """
-    ck = torch.load(path, map_location=device, weights_only=False)
+    ck = torch.load(path, map_location='cpu', weights_only=False)
     meta = ck.get('tokenizer')
     if meta is None:                                  # run 01~02
         itos = ck['itos']
@@ -49,8 +51,25 @@ def load(path):
     else:
         tok = CharTok(meta['vocab'][1:])
 
-    model = GPT(ck['cfg'], drop=0.0).to(device)
-    model.load_state_dict(ck['model'])
+    arch = ck['cfg'].get('arch', 'v1')
+    if arch == 'v2_moe':
+        m_cfg = dict(ck['cfg'])
+        m_cfg['use_mtp'] = False
+        m_cfg['mtp_weight'] = 0.0
+        m_cfg['use_static_capacity'] = False
+        model = GPTv2MoE(m_cfg, drop=0.0, init_weights=False).to(device)
+        sd = {
+            k: (v.float() if v.is_floating_point() else v)
+            for k, v in ck['model'].items()
+            if not k.startswith('mtp.')
+        }
+        model.load_state_dict(sd, strict=True)
+    elif arch == 'v2':
+        model = GPTv2(ck['cfg'], drop=0.0).to(device)
+        model.load_state_dict(ck['model'])
+    else:
+        model = GPT(ck['cfg'], drop=0.0).to(device)
+        model.load_state_dict(ck['model'])
     model.eval()
     return model, tok, ck
 

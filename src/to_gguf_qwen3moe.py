@@ -154,7 +154,9 @@ def main():
     print(f"입력 {a.ckpt} · {L}층 {C}차원 {H}헤드 · MoE {E}E top-{K} (h_exp={h_exp}) · vocab {cfg['vocab_size']:,}")
 
     t = remap_qwen3moe(sd, cfg)
-    model = GPTv2MoE(cfg, drop=0.0, init_weights=False).eval()
+    m_cfg = dict(cfg)
+    m_cfg['use_static_capacity'] = False
+    model = GPTv2MoE(m_cfg, drop=0.0, init_weights=False).eval()
     model.load_state_dict(sd)
     # GGUF는 expert_bias 없는 상태에서 검증 (cooldown 완료 기준 대조)
     for blk in model.blocks:
@@ -237,6 +239,7 @@ def main():
         with open(os.path.splitext(out_path)[0] + '.meta.json', 'w', encoding='utf-8') as f:
             json.dump({
                 'cfg': cfg, 'special': sp, 'iter': ck.get('iter'), 'val': ck.get('val'),
+                'tool_mode': ck.get('tool_mode'), 'think_mode': ck.get('think_mode'),
                 'n_vocab_gguf': len(tokens), 'n_params': n_params,
                 'tokenizer': {'kind': 'bpe', 'merges': [list(x) for x in m['merges']], 'vocab': list(m['vocab'])},
             }, f, ensure_ascii=False)

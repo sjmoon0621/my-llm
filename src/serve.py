@@ -24,6 +24,7 @@ from torch.nn import functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bpe import BPE                                            # noqa: E402
+from model_moe import GPTv2MoE                                 # noqa: E402
 from model_v2 import GPTv2                                    # noqa: E402
 from train_gpt import GPT, CharTok                             # noqa: E402
 
@@ -184,7 +185,7 @@ def main():
     a = ap.parse_args()
 
     dev = a.device if (a.device == 'cpu' or torch.backends.mps.is_available()) else 'cpu'
-    ck = torch.load(a.ckpt, map_location=dev, weights_only=False)
+    ck = torch.load(a.ckpt, map_location='cpu', weights_only=False)
     meta = ck.get('tokenizer')
     if meta is None:
         itos = ck['itos']
@@ -196,8 +197,21 @@ def main():
 
     # 체크포인트가 아키텍처를 들고 있다 (run 01~09는 키가 없어 v1으로 읽힌다)
     arch = ck['cfg'].get('arch', 'v1')
-    model = (GPTv2 if arch == 'v2' else GPT)(ck['cfg'], drop=0.0).to(dev)
-    model.load_state_dict(ck['model'])
+    if arch == 'v2_moe':
+        m_cfg = dict(ck['cfg'])
+        m_cfg['use_mtp'] = False
+        m_cfg['mtp_weight'] = 0.0
+        m_cfg['use_static_capacity'] = False
+        model = GPTv2MoE(m_cfg, drop=0.0, init_weights=False).to(dev)
+        sd = {
+            k: (v.float() if v.is_floating_point() else v)
+            for k, v in ck['model'].items()
+            if not k.startswith('mtp.')
+        }
+        model.load_state_dict(sd, strict=True)
+    else:
+        model = (GPTv2 if arch == 'v2' else GPT)(ck['cfg'], drop=0.0).to(dev)
+        model.load_state_dict(ck['model'])
     model.eval()
 
     sp = None if a.base else ck.get('special')

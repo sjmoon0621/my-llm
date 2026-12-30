@@ -20,6 +20,7 @@ COMMANDS = [
     ('k', '<n>', 'search 지문 개수'),
     ('compress', '<n>', '검색 문단 압축 문장 수 (0=원문 전체)'),
     ('assist', 'on|off', 'auto 모드 자동 검색 보조'),
+    ('think', 'auto|on|off', '추론(<|think|>) 모드 설정 (<|think|> 지원 모델)'),
     ('system', '[지침|off]', 'system 프롬프트 설정 (<|system|> 지원 모델)'),
     ('hist', '<n>', '모델에 넣는 이전 턴 수 (run24는 0 권장)'),
     ('ctx', '', '마지막 턴의 문맥 사용량 · 실제 프롬프트'),
@@ -47,6 +48,7 @@ HELP = """/help              이 도움말
 /k <n>             search 지문 개수 (현재 {rag_k})
 /compress <n>      검색 문단 압축 문장 수, 0=원문 전체 (현재 {rag_compress})
 /assist on|off     auto 모드 자동 검색 보조 (현재 {search_assist})
+/think auto|on|off 추론(<|think|>) 모드 (현재 {think})
 /system [지침|off] system 프롬프트 설정 (현재 {system_summary})
 /hist <n>          모델에 넣는 이전 턴 수 (현재 {keep_turns}; run24는 단일 턴 학습이라 0 권장)
 /ctx               마지막 턴의 문맥 사용량과 실제로 모델에 들어간 user 턴
@@ -58,10 +60,12 @@ HELP = """/help              이 도움말
 def state(sess, lm, models_dir=None):
     sys_prompt = getattr(sess, 'system_prompt', '') or ''
     supports_sys = bool(getattr(lm, 'supports_system', False) or isinstance((getattr(lm, 'special', None) or {}).get('system'), int))
+    supports_think = bool(getattr(lm, 'supports_think', False))
     return dict(ready=True, model=lm.info(), ckpt=lm.ckpt, mode=sess.mode, commands=COMMANDS,
                 models=models(models_dir),
                 tools=dict(sess.tools), rag_min=sess.rag_min, rag_k=sess.rag_k,
                 rag_compress=sess.rag_compress, search_assist=sess.search_assist,
+                think=getattr(sess, 'think', 'off'), supports_think=supports_think,
                 system_prompt=sys_prompt, supports_system=supports_sys,
                 system_summary=(sys_prompt[:24] + '…' if len(sys_prompt) > 24 else (sys_prompt or '없음')),
                 keep_turns=sess.keep_turns, block=lm.block, **sess.gen)
@@ -328,6 +332,14 @@ def apply(line, sess, lm, conversation_id=None, models_dir=None):
                 raise ValueError('사용법: /assist on|off')
             sess.search_assist = args[0] == 'on'
         return lm, '자동 검색 보조 ' + ('on' if sess.search_assist else 'off')
+    if cmd == 'think':
+        if args:
+            if len(args) != 1 or args[0] not in ('auto', 'on', 'off'):
+                raise ValueError('사용법: /think auto|on|off')
+            sess.think = args[0]
+        cur = getattr(sess, 'think', 'off')
+        note = '' if getattr(lm, 'supports_think', False) else ' (주의: 현재 모델은 <|think|> 미지원)'
+        return lm, '추론 모드 ' + cur + note
     if cmd == 'system':
         if not argstr:
             cur = getattr(sess, 'system_prompt', '') or ''
@@ -370,6 +382,7 @@ def apply(line, sess, lm, conversation_id=None, models_dir=None):
         old_lm = lm
         lm = LM(p, lm.dev); sess.lm = lm
         sess.mode = getattr(lm, 'tool_mode', None) or 'legacy'
+        sess.think = 'auto' if getattr(lm, 'think_mode', 'off') == 'adaptive' else 'off'
         sess.gen['n'] = min(sess.gen['n'], lm.block - 2)
         sess._last.clear()
         if old_lm is not None and old_lm is not lm and hasattr(old_lm, 'close'):

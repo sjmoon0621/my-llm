@@ -5,6 +5,7 @@ forced/auto 체크포인트는 TOOL_FORMAT.md와 같은 특수 토큰 시퀀스�
 문자열 기록에서 현재 모델 토크나이저로 다시 인코딩한다.
 """
 import json
+import re
 import time
 
 import _paths                                    # noqa: F401
@@ -14,6 +15,7 @@ from tools import calc, clock, compress_passage, looks_like_schedule_request, re
 
 TOOLS = ('calc', 'clock', 'search', 'memo', 'schedule')
 CALL_TOKEN_LIMIT = 64
+_DIGIT_MATH_RE = re.compile(r'^[0-9.,+\-*/=()% ]+$')
 
 
 class ContextBudgetError(ValueError):
@@ -40,6 +42,8 @@ class Session:
         self.keep_turns = 0
         self.gen = dict(n=300, temp=0.3, top_k=50, min_p=0.08, rep=1.2)
         self.mode = getattr(lm, 'tool_mode', None) or 'legacy'
+        self.think = 'auto' if getattr(lm, 'think_mode', 'off') == 'adaptive' else 'off'
+        self._rep_exempt_cache = (None, None)
         self._histories = {}           # conversation_id -> [(role, text)] (공개 호환 API)
         self._records = {}             # conversation_id -> [{user, assistant, tool?}]
         self._last = {}
@@ -123,7 +127,7 @@ class Session:
         return dict(gen=dict(self.gen), tools=dict(self.tools), rag_min=self.rag_min,
                     rag_k=self.rag_k, rag_compress=self.rag_compress,
                     search_assist=self.search_assist, system_prompt=self.system_prompt,
-                    keep_turns=self.keep_turns)
+                    keep_turns=self.keep_turns, think=self.think)
 
     def _active_system(self, execution):
         raw = str(execution.get('system_prompt', self.system_prompt) or '').strip()
@@ -175,7 +179,166 @@ class Session:
 
     @staticmethod
     def _sample_args(gen):
-        return {k: v for k, v in gen.items() if k != 'n'}
+        return {k: v for k, v in gen.items() if k not in ('n', 'rep_exempt_digits')}
+
+    def _digit_exempt_ids(self):
+        tok = getattr(self.lm, 'tok', None)
+        vocab = getattr(tok, 'vocab', None) or []
+        if not vocab:
+            return frozenset()
+        cid, cached = self._rep_exempt_cache
+        if cid == id(tok):
+            return cached
+        exempt = set()
+        for i in range(len(vocab)):
+            try:
+                s = tok.decode([i])
+            except Exception:
+                continue
+            if s and _DIGIT_MATH_RE.match(s):
+                exempt.add(i)
+        frozen = frozenset(exempt)
+        self._rep_exempt_cache = (id(tok), frozen)
+        return frozen
+
+    def _sample_kwargs(self, gen):
+        kw = self._sample_args(gen)
+        if gen.get('rep_exempt_digits'):
+            kw['rep_exempt'] = self._digit_exempt_ids()
+        return kw
+
+    def _think_active(self, execution):
+        if not getattr(self.lm, 'supports_think', False):
+            return False
+        think_pref = execution.get('think', self.think)
+        return getattr(self.lm, 'think_mode', 'off') == 'adaptive' or think_pref in ('auto', 'on')
+
+    def _generate_with_think(self, ids, answer_n, gen, stop, cancel_event, execution, prefix_out=()):
+        """<|think|>...<|end|> 사고 토큰과 최종 답변 토큰을 분리 yield한다.
+
+        반환값은 (ans_ids, think_text, total_gen_len)이며, 대화 이력에는 최종 답변만 남는다.
+        """
+        sample_kw = self._sample_kwargs(gen)
+        if not self._think_active(execution):
+            out = []
+            for token in prefix_out:
+                self._check_cancel(cancel_event)
+                out.append(token)
+                yield ('token', token)
+            if answer_n:
+                extra = dict(seed_gen=list(out)) if out else {}
+                for token in self.lm.generate(ids + out, n=answer_n, stop=stop,
+                                              cancel_event=cancel_event, **sample_kw, **extra):
+                    self._check_cancel(cancel_event)
+                    out.append(token)
+                    yield ('token', token)
+            return out, '', len(out)
+
+        sp = self.lm.special
+        tid, eid = sp['think'], sp['end']
+        think_pref = execution.get('think', self.think)
+        if think_pref not in ('auto', 'on', 'off'):
+            think_pref = 'auto'
+        total_n = len(prefix_out) + max(0, answer_n)
+        th_ids = []
+        ans_ids = []
+
+        def _gen_ans(prompt_ids, max_toks, seed=()):
+            rem = min(max(0, max_toks), max(0, self.lm.block - len(prompt_ids)))
+            if rem <= 0:
+                return
+            extra = dict(seed_gen=list(seed)) if seed else {}
+            for token in self.lm.generate(prompt_ids, n=rem, stop=stop,
+                                          cancel_event=cancel_event, **sample_kw, **extra):
+                self._check_cancel(cancel_event)
+                ans_ids.append(token)
+                yield ('token', token)
+
+        def _read_think_after_open(open_ids, already_ids=()):
+            """<|think|> 이후 사고 토큰을 <|end|>까지 읽은 뒤 답변을 생성한다."""
+            cur_prompt = open_ids + list(already_ids)
+            th_state = {}
+            th_rem = min(max(0, total_n - len(already_ids)), max(0, self.lm.block - len(cur_prompt)))
+            if th_rem > 0:
+                for token in self.lm.generate(cur_prompt, n=th_rem, stop=set(stop) | {eid},
+                                              stop_state=th_state, cancel_event=cancel_event,
+                                              **sample_kw):
+                    self._check_cancel(cancel_event)
+                    th_ids.append(token)
+                    yield ('think', token)
+            if th_state.get('token') == eid:
+                ans_prompt = open_ids + list(already_ids) + th_ids + [eid]
+                ans_rem = total_n - len(already_ids) - len(th_ids)
+                yield from _gen_ans(ans_prompt, ans_rem)
+
+        if think_pref == 'off':
+            if prefix_out and prefix_out[0] != tid:
+                for token in prefix_out:
+                    self._check_cancel(cancel_event)
+                    ans_ids.append(token)
+                    yield ('token', token)
+                yield from _gen_ans(ids + ans_ids, answer_n, seed=ans_ids)
+            else:
+                yield from _gen_ans(ids + [tid, eid], total_n)
+            return ans_ids, '', len(ans_ids)
+
+        if think_pref == 'on':
+            nl_ids = self.lm.tok.encode('\n')
+            open_ids = ids + [tid] + nl_ids
+            if len(open_ids) >= self.lm.block:
+                yield from _gen_ans(ids + [tid], total_n)
+                return ans_ids, '', len(ans_ids)
+            first_state = {}
+            first_th = list(self.lm.generate(open_ids, n=1, stop=stop, ban={eid},
+                                             stop_state=first_state, cancel_event=cancel_event,
+                                             **sample_kw))
+            if not first_th:
+                return ans_ids, '', 0
+            self._check_cancel(cancel_event)
+            th_ids.append(first_th[0])
+            yield ('think', first_th[0])
+            yield from _read_think_after_open(open_ids, already_ids=first_th)
+            return ans_ids, self.lm.decode(th_ids).strip(), len(th_ids) + len(ans_ids)
+
+        # think_pref == 'auto'
+        if prefix_out:
+            if prefix_out[0] != tid:
+                for token in prefix_out:
+                    self._check_cancel(cancel_event)
+                    ans_ids.append(token)
+                    yield ('token', token)
+                yield from _gen_ans(ids + ans_ids, answer_n, seed=ans_ids)
+                return ans_ids, '', len(ans_ids)
+            open_ids = ids + [tid]
+        else:
+            peek_state = {}
+            peek = list(self.lm.generate(ids, n=1, stop=stop, stop_state=peek_state,
+                                         cancel_event=cancel_event, **sample_kw))
+            if not peek:
+                return ans_ids, '', 0
+            if peek[0] != tid:
+                self._check_cancel(cancel_event)
+                ans_ids.append(peek[0])
+                yield ('token', peek[0])
+                yield from _gen_ans(ids + ans_ids, max(0, total_n - 1), seed=ans_ids)
+                return ans_ids, '', len(ans_ids)
+            open_ids = ids + [tid]
+
+        inner_state = {}
+        inner = list(self.lm.generate(open_ids, n=1, stop=set(stop) | {eid},
+                                      stop_state=inner_state, cancel_event=cancel_event,
+                                      **sample_kw))
+        if inner_state.get('token') == eid:
+            # Auto Thinking OFF (<|think|><|end|> answer)
+            yield from _gen_ans(open_ids + [eid], total_n)
+            return ans_ids, '', len(ans_ids)
+        if not inner:
+            return ans_ids, '', 0
+        self._check_cancel(cancel_event)
+        th_ids.append(inner[0])
+        yield ('think', inner[0])
+        yield from _read_think_after_open(open_ids, already_ids=inner)
+        return ans_ids, self.lm.decode(th_ids).strip(), len(th_ids) + len(ans_ids)
 
     @staticmethod
     def _greedy_args():
@@ -284,30 +447,23 @@ class Session:
         records, ids, tool, arg, result, decision, prefix_out, answer_n = turn
         yield ('tool', tool, arg, result)
         yield ('prompt', len(ids))
-        out = []
-        for token in prefix_out:
-            self._check_cancel(cancel_event)
-            out.append(token)
-            yield ('token', token)
-        if answer_n:
-            stop = {self.lm.special['eot'], self.lm.special['user']}
-            if tool is not None:
-                stop.add(self.lm.special['tool'])
-            extra = dict(seed_gen=list(out)) if out else {}
-            for token in self.lm.generate(ids + out, n=answer_n, stop=stop, cancel_event=cancel_event,
-                                          **self._sample_args(gen), **extra):
-                self._check_cancel(cancel_event)
-                out.append(token)
-                yield ('token', token)
+        stop = {self.lm.special['eot'], self.lm.special['user']}
+        if tool is not None:
+            stop.add(self.lm.special['tool'])
+        out, think_text, total_gen = yield from self._generate_with_think(
+            ids, answer_n, gen, stop, cancel_event, execution, prefix_out=prefix_out)
         self._check_cancel(cancel_event)
-        text = self.lm.decode(out).strip()
+        text = self.lm.decode(out)
+        if think_text:
+            text = text.lstrip('\n')
+        text = text.strip()
         sec = time.time() - t0
-        self._remember(conversation_id, tool=tool, arg=arg, prompt_tokens=len(ids), gen_tokens=len(out),
+        self._remember(conversation_id, tool=tool, arg=arg, prompt_tokens=len(ids), gen_tokens=total_gen,
                        turns_used=len(records), user_turn=msg, prompt_turns=self._prompt_turns(records, msg),
                        prompt_display=self._protocol_display(records, msg, tool, arg, result, sys_text),
                        system_prompt=sys_text, block=self.lm.block, ckpt=getattr(self.lm, 'ckpt', ''),
-                       mode=self.mode, decision=decision, sec=sec)
-        yield ('done', text, len(out), sec)
+                       mode=self.mode, think=think_text, decision=decision, sec=sec)
+        yield ('done', text, total_gen, sec)
         record_tool = dict(name=tool, arg=arg or '', result=result) if tool else None
         self._commit(conversation_id, msg, text, record_tool)
 
