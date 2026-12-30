@@ -11,8 +11,8 @@ Public model releases are hosted on Hugging Face: **[huggingface.co/sjmoon21](ht
 | Stage | Architecture | Params (Total / Active) | Corpus / Budget | Status |
 |---|---|---|---|---|
 | Early milestones | `11M` → `75.32M` (`GPTv2`, 20L, `d=512`, 8H, RMSNorm, RoPE, SwiGLU, QK-Norm) | `75.32M` / `75.32M` | Bilingual ko/en + wiki/namuwiki + SFT | Public GGUF (`SJ-0.7.1simft`) |
-| Season 1 dense backbone (`base_400M`) | `GPTv2` (26L, `d=1024`, 16Q/4KV, `SwiGLU h=2752`, 32k byte-BPE) | `396.03M` / `396.03M` | `15.34B` tokens (`corpus_v6`) + SFT/RLAIF | Completed (`IFEval-7: 87.1%`, `KoBEST 3-Task: 0.501`, `HAE-RAE 1.0: 20.6%`, `KoSimpleQA: 5.5%`) |
-| **Current: MoE Upcycling (`400M → 32E Top-4 + MTP`)** | Fine-Grained MoE (`32E top-4`, `h_exp=768`, `alpha=4.0`, `softmax-then-topK`, aux-loss-free bias balancing + cooldown, `MTP +1 head`) | **`2.155B` train / `2.140B` infer / `0.422B` active** | `20.00B` tokens (`corpus_v7`, 34.99M docs) + `20M` val | Code & data ready; PyTorch/XLA SPMD (`CF=1.25`) targeting Cloud TPUs |
+| Season 1 dense backbone (`base_400M`) | `GPTv2` (26L, `d=1024`, 16Q/16KV, `SwiGLU h=2752`, 32k byte-BPE) | `396.03M` / `396.03M` | `15.34B` tokens (`corpus_v6`) + SFT/RLAIF | Completed (`IFEval-7: 87.1%`, `KoBEST 3-Task: 0.501`, `HAE-RAE 1.0: 20.6%`, `KoSimpleQA: 5.5%`) |
+| **Current: MoE Upcycling (`400M → 32E Top-4 + MTP`)** | Fine-Grained MoE (`32E top-4`, `h_exp=768`, `alpha=4.0`, `softmax-then-topK`, aux-loss-free bias balancing + cooldown, `MTP +1 head`) | **`2.155B` train / `2.140B` infer / `0.422B` active** | `20.00B` tokens (`corpus_v7`, 34.99M docs) + `20M` val | Code & data ready; PyTorch/XLA SPMD (`GShard S=512, CF=1.25, chunked CE`) targeting Cloud TPUs |
 
 > **Research motivation:** In `base_400M`, instruction-following scaled well (`IFEval-7: 87.1%`), while factual Korean knowledge remained bottlenecked by dense FFN capacity (`219.8M`). Upcycling the dense FFN into a Fine-Grained `32E top-4` MoE expands knowledge capacity while keeping active inference cost near the 400M baseline (`~0.422B` active) for local Apple Silicon deployment.
 
@@ -27,7 +27,7 @@ Public model releases are hosted on Hugging Face: **[huggingface.co/sjmoon21](ht
   - **GGUF export:** `qwen3moe` remapping and `llama.cpp` execution verified (`gguf_remap_clean=True`).
 - **Prepared Data & Post-Training Pipeline:**
   - **`corpus_v7`:** Deduplicated `20,000,006,374` train tokens across 20 shards (`34,992,983` documents) plus a `20,000,026`-token validation split (`258,295` duplicates removed).
-  - **Process+CoT SFT v6** ([notes/54](notes/54-Riemann-8K-Process-CoT-SFT-설계-2026-12-26.md)): Inspired by *Riemann-8K*, an `18,000`-sample Korean dataset covering Whole, Hinted RAG, Repair, Bridge (`search → search` / `search → calc`), and Multi-turn supervision with toggleable Qwen3-style empty `<|think|>` blocks (Auto / forced ON / forced OFF).
+  - **Process+CoT SFT v6** ([notes/54](notes/54-Riemann-8K-Process-CoT-SFT-설계-2026-12-26.md), [notes/56](notes/56-400M-SFT-v6-Full-결과-및-TPU-OOM-분석-2026-12-30.md)): Inspired by *Riemann-8K*, a Korean dataset covering Whole, Hinted RAG, Repair, Bridge (`search → search` / `search → calc`), and Multi-turn supervision with toggleable Qwen3-style empty `<|think|>` blocks (Auto / forced ON / forced OFF). **Run 55 (`sft400-v6-full`, `183.4k` rows, `18,000` steps, `best val 1.3368`)** on the `350`-item disjoint holdout: **`auto_rp112` `58.57%`** (`99.6%` / `249/250` `<|think|>` closure) > `force_on_rp112` `54.57%` > `force_off` `48.00%` (`b3_bridge 86%`, `b2_repair 90%`, `b4_multiturn 96%`, `a1_exam 62%`).
 - **Local RAG & Tool-Use Harness** (`harness/`):
   - Multi-step tool loop with custom retrieval, CLI/web UI, and unit tests.
 
@@ -97,3 +97,4 @@ All local scripts use the project virtual environment (`.venv/bin/python`, pure 
 - Fine-Grained MoE Upcycling 설계·75M 리허설: [notes/52-Fine-Grained-MoE-Upcycling-설계-2026-12-17.md](notes/52-Fine-Grained-MoE-Upcycling-설계-2026-12-17.md)
 - Process+CoT SFT v6 (Riemann-8K 기반) 설계: [notes/54-Riemann-8K-Process-CoT-SFT-설계-2026-12-26.md](notes/54-Riemann-8K-Process-CoT-SFT-설계-2026-12-26.md)
 - Google TRC 신청서 초안: [notes/55-Google-TRC-신청서-초안-2026-12-28.md](notes/55-Google-TRC-신청서-초안-2026-12-28.md)
+- 400M SFT v6 Full 결과 · TPU OOM 분석: [notes/56-400M-SFT-v6-Full-결과-및-TPU-OOM-분석-2026-12-30.md](notes/56-400M-SFT-v6-Full-결과-및-TPU-OOM-분석-2026-12-30.md)

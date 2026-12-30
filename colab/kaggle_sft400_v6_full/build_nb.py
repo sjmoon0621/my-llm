@@ -61,7 +61,7 @@ def make_code_cell(code):
 
 CELL0_MD = r"""# 400M SFT v6 Full — `v5_1 (165.8k, 6 Helium)` + `full_v2_helium (7/7)` (`Adaptive <|think|>`, `1.5ep`)
 
-- **Base:** `base_400M/best.pt` (`26L, C=1024, 16Q/4KV, QK-Norm, SwiGLU`) from private HF `sjmoon21/corpus-v7-20b`
+- **Base:** `base_400M/best.pt` (`26L, C=1024, 16Q/16KV, QK-Norm, SwiGLU`) from private HF `sjmoon21/corpus-v7-20b`
 - **Training:** 2×T4 DDP, `block=2048`, `bs=2 × ga=4`, `epochs=1.5`, `lr=2e-5 → 2e-6`, `warmup=200`, `replay stream w=0.2 (shard_00.bin)`, `max-minutes=620`
 - **Checkpoints:** `best.pt`, `final.pt`, `snap_*.pt` (`snap_every=5000`), `train.log` → `/kaggle/working/`
 - **Eval (4-way, `b3_bridge` 도구 결과 프리필 수정 반영):**

@@ -61,7 +61,7 @@ def make_code_cell(code):
 
 CELL0_MD = r"""# 400M SFT v6 통제 A/B — `Whole-only` vs `Whole 70% + Process/CoT 30% (Adaptive <|think|>)`
 
-- **Base:** `base_400M/best.pt` (`26L, C=1024, 16Q/4KV, QK-Norm, SwiGLU`) from private HF `sjmoon21/corpus-v7-20b`
+- **Base:** `base_400M/best.pt` (`26L, C=1024, 16Q/16KV, QK-Norm, SwiGLU`) from private HF `sjmoon21/corpus-v7-20b`
 - **Controlled Budget:** 2×T4 DDP, `block=2048`, `bs=2 × ga=4`, `epochs=1.25`, `lr=2e-5 → 2e-6`, `replay stream w=0.2 (shard_00.bin)`
 - **Arms:**
   - **Arm A:** `sft_v6_ab/arm_a_whole.jsonl` (`--think-mode off`)
