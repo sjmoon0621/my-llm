@@ -844,10 +844,13 @@ def main():
             write_train_state(step_now, tok_now, val_v7_loss, val_v6_loss)
         say(f'  저장: {path} (step {step_now}, {tok_now/1e9:.3f}B tok, {os.path.getsize(path)/1e6:.1f} MB)')
         uploaded = upload_hf(path, fname)
-        if sync_state:
-            state_ok = upload_hf(state_json_path, 'train_state.json')
-            if args.hf_sync_repo and uploaded and not state_ok:
-                say(f'  [경고] {fname} 업로드 성공했으나 train_state.json 업로드 실패 — 원격 커서가 구버전일 수 있음')
+        if fname == 'latest_weights.pt' and args.hf_sync_repo:
+            if uploaded:
+                state_ok = upload_hf(state_json_path, 'train_state.json')
+                if not state_ok:
+                    say(f'  [경고] {fname} 업로드 성공했으나 train_state.json 업로드 실패 — 원격 커서가 구버전일 수 있음')
+            else:
+                say(f'  [경고] {fname} 업로드 실패로 원격 train_state.json 업로드 생략 (커서 불일치 방지)')
         if args.hf_sync_repo and uploaded and fname not in ('latest_weights.pt', 'final.pt'):
             os.remove(path)
             say(f'  로컬 스냅샷 정리(HF 업로드 확인): {path}')
@@ -1017,7 +1020,13 @@ def main():
     # ── 5. 최종 저장 & GGUF 호환 자가 검증 ───────────────────────────────────
     final_sd = save_weights_ckpt('final.pt', total_steps, cum_tokens, last_v7, last_v6)
     shutil.copy2(os.path.join(args.run, 'final.pt'), latest_path)
-    upload_hf(latest_path, 'latest_weights.pt')
+    latest_ok = upload_hf(latest_path, 'latest_weights.pt')
+    if args.hf_sync_repo:
+        if latest_ok:
+            if not upload_hf(state_json_path, 'train_state.json'):
+                say('  [경고] latest_weights.pt 업로드 성공했으나 train_state.json 업로드 실패 — 원격 커서가 구버전일 수 있음')
+        else:
+            say('  [경고] latest_weights.pt 업로드 실패로 원격 train_state.json 업로드 생략 (커서 불일치 방지)')
     max_b_end = max((float(b.ffn.expert_bias.detach().cpu().abs().max().item()) for b in model.blocks), default=0.0)
     g_sd = remap_qwen3moe(final_sd, model.cfg)
     gguf_clean = (max_b_end < 1e-4) and (not any('mtp' in k for k in g_sd))

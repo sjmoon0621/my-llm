@@ -116,5 +116,5 @@
 - **`--capacity-group-size 512` 복귀**: `S=256`은 `grad_ckpt` 기준 `dispatch/combine` 1개 층분(`~10~20 MB`)만 절감하고 균등 라우팅 기대 드롭률을 `0.08% → 0.54%`(약 7배)로 올리므로 `S=512`로 복귀(`CELL0_MD` `16Q/4KV → 16Q/16KV`도 정정).
 - **`_chunked_ce_and_zloss` `-100` 마스킹**: `z_loss_coef > 0`일 때 `-100` 무시 토큰을 마스크한 뒤 `valid`로 나누도록 수정.
 - **`move_and_shard_model_spmd` `tie_emb=True` 보존**: 이동 전 `tied` 여부를 기록해 `head` 개별 이동을 생략하고 `model.head.weight = model.tok_emb.weight`로 재연결.
-- **`train_state.json` 동기화 범위 한정 + 엄격 JSON**: `latest_weights.pt`·`final.pt` 저장 시에만 `train_state.json`을 갱신·업로드(업로드 실패 시 경고 로그)하고, 비유한 값(`inf`/`-inf`/`nan`)은 `None` 변환 + `allow_nan=False` 적용.
+- **`train_state.json` 동기화 범위 한정 + 엄격 JSON**: 로컬 `train_state.json`은 `latest_weights.pt`·`final.pt` 저장 시에만 갱신하고, 원격 HF `train_state.json` 업로드는 `latest_weights.pt` 업로드 성공(`uploaded=True`) 시에만 수행(실패 시 스큐 방지 생략 경고, 종료부도 동일 규칙)한다. 비유한 값(`inf`/`-inf`/`nan`)은 `None` 변환 + `allow_nan=False` 적용.
 - **실측 보류 항목(HIGH #1)**: `AdamW(capturable=False)` Python-float 스칼라 재컴파일 여부는 실제 Kaggle TPU v5e-8 `v10` 첫 실행의 Step 1→4 `cmp=` 증가 여부로 판별한다.
