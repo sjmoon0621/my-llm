@@ -97,7 +97,7 @@
 3. **GShard 그룹 축소 (`--capacity-group-size 256`)**: `S=256, CF=1.25` (`cap=40`)로 `dispatch/combine` 텐서 크기를 2배 절감.
 
 ### `v10` 추가 방어 조치 3건 (전체 OOM·디스크 점검 반영)
-1. **`clip_grad_norm_(..., 1.0, foreach=False)`**: PyTorch 기본값 `foreach=True`가 XLA에서 다중 텐서 임시 버퍼/그래프 오버헤드를 만들지 않도록 비활성화.
+1. **`clip_grad_norm_(..., 1.0, foreach=False)`**: PyTorch 기본값 `foreach=None`이 백엔드별 분기로 다중 텐서 임시 버퍼/그래프 오버헤드를 만들지 않도록 단일 텐서 경로로 고정.
 2. **모듈·블록 단위 이동+샤딩 (`move_and_shard_model_spmd`) + `[hbm-init]` 로깅**: 기존 `model.to(device)` 한 번에 전체 가중치가 칩마다 복제(`~8.62 GB`)되는 피크를 없애기 위해 `tok_emb`/`norm_f`/`head`/`mtp`와 각 `blocks[i]`를 순서대로 올린 직후 SPMD 샤딩(`seen_ids`로 `tie_emb` 중복 샤딩 방지) + `xla_sync()`하고, 마지막에 `model.to(device)`로 `freqs_cis` 등 최상위 버퍼를 정리한다. `after_model_shard`·`after_opt_and_grad_shard` 시점에 `[hbm-init]` HBM 사용량을 기록한다.
 3. **HF 업로드 확인 후 로컬 `/tmp` 스냅샷 정리**: `upload_hf`가 성공 여부(`bool`)를 반환하도록 바꾸고, `--hf-sync-repo`가 설정되고 업로드가 성공한 경우에만 `latest_weights.pt`·`final.pt`를 제외한 로컬 스냅샷(`best.pt`, `stable.pt`, `snap_*.pt`)을 삭제한다. (`best.pt` 삭제 후 다음 평가에서 불필요하게 재저장·재업로드하지 않도록 `best_ckpt_saved` 플래그로 추적.)
 
@@ -107,6 +107,14 @@
 3. **세션 재개 시 원격 `best.pt` 덮어쓰기 방지**: `best_ckpt_saved` 초기값에 `resuming_weights and math.isfinite(best_val)` 조건을 추가해, 로컬 `best.pt`가 없는 새 VM에서 더 나쁜 첫 평가로 HF `best.pt`를 덮어쓰지 않도록 수정했다.
 4. **임시 HF 체크포인트 삭제 + 초기화 동기화 분할 + 재개 샤드 선다운로드 제거**:
    - `_ckpts/`로 받은 임시 `latest_weights.pt`·`base_400M/best.pt`는 로드 직후 삭제(로컬 지정 `--init-moe`/`--init-dense`는 보존)해 `/tmp` 피크를 `~4.3 GB` 절감.
-   - `init_and_shard_adamw_spmd`와 `init_and_shard_grads_spmd` 사이에 `xla_sync()`를 추가해 654개 `zeros_like` 초기화 컴파일을 분할.
+   - `init_and_shard_adamw_spmd`와 `init_and_shard_grads_spmd` 사이에 `xla_sync()`를 추가해 990개 `zeros_like` 초기화(샤딩 대상 2D/3D `654개`) 컴파일을 분할.
    - `ShardedBinStream(..., init_state=...)`를 추가하고 재개 커서를 스트림 생성 전에 해석해 미사용 shard 0 선다운로드를 제거.
-   - `export_model_weights_tpu(..., xla_sync=xla_sync)` 통일 및 상단 docstring 예시를 현행 `bs=1 × ga=16, S=256, ce_chunk=512, --skip-init-eval`로 갱신.
+   - `export_model_weights_tpu(..., xla_sync=xla_sync)` 통일 및 상단 docstring 예시를 현행 `bs=1 × ga=16, S=512, ce_chunk=512, --skip-init-eval`로 갱신.
+
+### `v10` 독립 재검증(커밋 `eff6fd1`, `PASS WITH WARNINGS`) 안 A 반영
+- **`zero_grads_spmd` (`p.grad.mul_(0.0)`)**: `opt.zero_grad(set_to_none=False)`(`zero_()`) 대신 기존 샤딩 텐서를 입력으로 받는 `mul_(0.0)`을 사용해 XLA GSPMD 샤딩 애노테이션 유실 위험을 제거.
+- **`--capacity-group-size 512` 복귀**: `S=256`은 `grad_ckpt` 기준 `dispatch/combine` 1개 층분(`~10~20 MB`)만 절감하고 균등 라우팅 기대 드롭률을 `0.08% → 0.54%`(약 7배)로 올리므로 `S=512`로 복귀(`CELL0_MD` `16Q/4KV → 16Q/16KV`도 정정).
+- **`_chunked_ce_and_zloss` `-100` 마스킹**: `z_loss_coef > 0`일 때 `-100` 무시 토큰을 마스크한 뒤 `valid`로 나누도록 수정.
+- **`move_and_shard_model_spmd` `tie_emb=True` 보존**: 이동 전 `tied` 여부를 기록해 `head` 개별 이동을 생략하고 `model.head.weight = model.tok_emb.weight`로 재연결.
+- **`train_state.json` 동기화 범위 한정 + 엄격 JSON**: `latest_weights.pt`·`final.pt` 저장 시에만 `train_state.json`을 갱신·업로드(업로드 실패 시 경고 로그)하고, 비유한 값(`inf`/`-inf`/`nan`)은 `None` 변환 + `allow_nan=False` 적용.
+- **실측 보류 항목(HIGH #1)**: `AdamW(capturable=False)` Python-float 스칼라 재컴파일 여부는 실제 Kaggle TPU v5e-8 `v10` 첫 실행의 Step 1→4 `cmp=` 증가 여부로 판별한다.

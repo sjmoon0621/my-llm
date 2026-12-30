@@ -9,7 +9,7 @@
       --run /tmp/run_moe_32e_tpu --copy-logs-dir /kaggle/working \
       --hf-data-repo sjmoon21/corpus-v7-20b --hf-cache-dir /tmp/corpus_v7_hf --keep-hf-shards 2 \
       --hf-sync-repo sjmoon21/moe-32e-cpt-ckpts --auto-resume-hf \
-      --block-size 2048 --per-chip-bs 1 --grad-accum 16 --capacity-factor 1.25 --capacity-group-size 256 --ce-chunk-size 512 --skip-init-eval --grad-ckpt --save-dtype bf16 \
+      --block-size 2048 --per-chip-bs 1 --grad-accum 16 --capacity-factor 1.25 --capacity-group-size 512 --ce-chunk-size 512 --skip-init-eval --grad-ckpt --save-dtype bf16 \
       --total-tokens 20000000000 --lr 1.5e-4 --min-lr 1.5e-5 --warmup 1000 --re-warmup 50 \
       --decay-frac 0.15 --decay-shape 1-sqrt --max-minutes 490
 
@@ -97,7 +97,8 @@ def _chunked_ce_and_zloss(head, hidden, targets, chunk_size, z_loss_coef=0.0,
         ce_s = F.cross_entropy(lg.reshape(-1, lg.size(-1)), t_c.reshape(-1), reduction='sum')
         if use_z:
             lz = torch.logsumexp(lg, dim=-1)
-            z_s = (lz ** 2).sum()
+            mask = (t_c != -100).to(lz.dtype)
+            z_s = ((lz ** 2) * mask).sum()
             return ce_s, z_s
         return ce_s
 
@@ -241,6 +242,11 @@ def move_and_shard_model_spmd(model, device, xs, mesh, world, xla_sync=None):
 
     seen_ids = set()
     n_sharded = 0
+    tied = (
+        getattr(model, 'head', None) is not None
+        and getattr(model, 'tok_emb', None) is not None
+        and model.head.weight is model.tok_emb.weight
+    )
 
     def _place_module(mod):
         nonlocal n_sharded
@@ -258,9 +264,13 @@ def move_and_shard_model_spmd(model, device, xs, mesh, world, xla_sync=None):
             xla_sync()
 
     for attr in ('tok_emb', 'norm_f', 'head', 'mtp'):
+        if attr == 'head' and tied:
+            continue
         sub = getattr(model, attr, None)
         if sub is not None:
             _place_module(sub)
+    if tied:
+        model.head.weight = model.tok_emb.weight
     for blk in model.blocks:
         _place_module(blk)
 
@@ -313,6 +323,13 @@ def init_and_shard_grads_spmd(model, xs, mesh, world):
                 xs.mark_sharding(p.grad, mesh, spec)
                 n_grad_sharded += 1
     return n_grad_sharded
+
+
+def zero_grads_spmd(model):
+    """p.grad를 mul_(0.0)으로 제자리 초기화해 XLA GSPMD 샤딩 애노테이션을 보존한다."""
+    for p in model.parameters():
+        if p.grad is not None:
+            p.grad.mul_(0.0)
 
 
 def export_model_weights_tpu(model, save_dtype, xm=None, xla_sync=None):
@@ -766,21 +783,26 @@ def main():
         return float(tot.item()) / len(batches_list)
 
     def write_train_state(step_now, tok_now, val_v7_loss=None, val_v6_loss=None):
-        bv = float(best_val)
+        def _fin(v):
+            if v is None:
+                return None
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+
         st_payload = {
             'step': int(step_now),
             'cum_tokens': int(tok_now),
-            'best_val': None if math.isnan(bv) else bv,
-            'next_snap_tok': None if math.isinf(next_snap_tok) else float(next_snap_tok),
+            'best_val': _fin(best_val),
+            'next_snap_tok': _fin(next_snap_tok),
             'stream': stream.state_dict(),
-            'last_val_v7': None if (val_v7_loss is None or math.isnan(float(val_v7_loss))) else float(val_v7_loss),
-            'last_val_v6': None if (val_v6_loss is None or math.isnan(float(val_v6_loss))) else float(val_v6_loss),
+            'last_val_v7': _fin(val_v7_loss),
+            'last_val_v6': _fin(val_v6_loss),
             'source_device': 'cpu' if args.cpu else f'tpu-v5e-{world}',
             'updated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         }
         tmp_j = state_json_path + '.tmp'
         with open(tmp_j, 'w', encoding='utf-8') as jf:
-            json.dump(st_payload, jf, indent=2)
+            json.dump(st_payload, jf, indent=2, allow_nan=False)
         os.replace(tmp_j, state_json_path)
         return state_json_path
 
@@ -817,10 +839,15 @@ def main():
         }
         torch.save(payload, tmp)
         os.replace(tmp, path)
-        write_train_state(step_now, tok_now, val_v7_loss, val_v6_loss)
+        sync_state = fname in ('latest_weights.pt', 'final.pt')
+        if sync_state:
+            write_train_state(step_now, tok_now, val_v7_loss, val_v6_loss)
         say(f'  저장: {path} (step {step_now}, {tok_now/1e9:.3f}B tok, {os.path.getsize(path)/1e6:.1f} MB)')
         uploaded = upload_hf(path, fname)
-        upload_hf(state_json_path, 'train_state.json')
+        if sync_state:
+            state_ok = upload_hf(state_json_path, 'train_state.json')
+            if args.hf_sync_repo and uploaded and not state_ok:
+                say(f'  [경고] {fname} 업로드 성공했으나 train_state.json 업로드 실패 — 원격 커서가 구버전일 수 있음')
         if args.hf_sync_repo and uploaded and fname not in ('latest_weights.pt', 'final.pt'):
             os.remove(path)
             say(f'  로컬 스냅샷 정리(HF 업로드 확인): {path}')
@@ -864,8 +891,8 @@ def main():
         for pg in opt.param_groups:
             pg['lr'] = lr_now
 
-        # init_and_shard_grads_spmd 및 직전 스텝 말미 zero_grad + xla_sync()로 이미 0이므로
-        # 여기서 중복 zero_grad를 부르지 않아 micro-batch 0과 1~N-1을 단일 XLA 그래프로 유지한다.
+        # init_and_shard_grads_spmd 및 직전 스텝 말미 zero_grads_spmd + xla_sync()로 이미 0이므로
+        # 여기서 중복 zero를 부르지 않아 micro-batch 0과 1~N-1을 단일 XLA 그래프로 유지한다.
         mb_ce = []
         mb_mtp = []
 
@@ -897,7 +924,7 @@ def main():
             rem = total_steps - step
             model.decay_expert_biases((rem - 1) / rem)
 
-        opt.zero_grad(set_to_none=False)
+        zero_grads_spmd(model)
         if xla_sync is not None:
             xla_sync()
 
