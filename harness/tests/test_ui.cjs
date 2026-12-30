@@ -74,10 +74,10 @@ const ids = [
   'modelInfo', 'modelStatus', 'modelList', 'convs', 'context', 'nav', 'newChat',
   'navButton', 'modelsButton', 'infoButton', 'modelsDrawer', 'infoDrawer',
   'pickFolder', 'saveFolder', 'rescanModels', 'slash', 'palette', 'chatForm',
-  'ragMin', 'ragK', 'keepTurns', 'temperature', 'minP', 'maxTokens', 'repeatPenalty', 'conversationSearch',
+  'ragMin', 'ragK', 'keepTurns', 'temperature', 'minP', 'maxTokens', 'repeatPenalty', 'thinkMode', 'conversationSearch',
 ];
 const elements = new Map(ids.map(id => ['#' + id, new Element(
-  id === 'query' ? 'textarea' : id === 'modelSelect' ? 'select' : id === 'chatForm' ? 'form' : 'div'
+  id === 'query' ? 'textarea' : (id === 'modelSelect' || id === 'thinkMode') ? 'select' : id === 'chatForm' ? 'form' : 'div'
 )]));
 const tools = ['calc', 'clock', 'search'].map(name => {
   const element = new Element('button');
@@ -364,6 +364,39 @@ async function main() {
   assert.equal(run('busyRequest.el'), liveBotEl, 'subsequent deltas keep the same DOM node without full rerender');
   assert.equal(liveBotEl._answer.textContent, '첫 토큰');
   run('setBusy(null)');
+
+  // <|think|> 스트리밍은 실시간으로 펼쳐지고, 첫 답변 delta가 오면 자동 접히며, 이력 재렌더 시 접힘·수동 펼침 유지 & HTML 이스케이프된다.
+  run("setBusy({id:'stream-think',conversationId:currentId,bot:null,restored:false})");
+  run("updateLiveBot({type:'think',text:'먼저 '})");
+  const liveThinkEl = run('busyRequest.el');
+  assert(liveThinkEl && liveThinkEl._thinkBox && liveThinkEl._thinkBox.classList.contains('live'), 'live think box is created');
+  assert(liveThinkEl._thinkBox.classList.contains('open'), 'live think box opens while streaming');
+  assert.equal(liveThinkEl._thinkName.textContent, '생각 중…');
+  run("updateLiveBot({type:'think',text:'계산 <script>x</script>'})");
+  assert.equal(run('busyRequest.el'), liveThinkEl, 'subsequent think chunks update incrementally without full rerender');
+  assert.equal(liveThinkEl._thinkBody.textContent, '먼저 계산 <script>x</script>');
+  assert.equal(liveThinkEl._thinkBody.innerHTML, '', 'think text uses textContent, never raw HTML');
+  run("updateLiveBot({type:'delta',text:'정답'})");
+  assert(!liveThinkEl._thinkBox.classList.contains('live'), 'first answer delta ends live think state');
+  assert(!liveThinkEl._thinkBox.classList.contains('open'), 'think box collapses automatically once answer starts');
+  assert.equal(liveThinkEl._thinkName.textContent, '생각 과정');
+  assert.equal(liveThinkEl._thinkBox._head.attributes['aria-expanded'], 'false');
+  run("updateLiveBot({type:'done',n:5,sec:1,prompt_tokens:3,think:'먼저 계산 <script>x</script>'})");
+  assert.equal(run('busyRequest.bot.meta.think'), '먼저 계산 <script>x</script>');
+  run('setBusy(null)');
+
+  const savedThinkItem = run("renderItem({type:'bot',text:'정답',status:'completed',complete:true,request_id:'saved-th',tools:[],meta:{think:'저장된 생각'}})");
+  assert(savedThinkItem._thinkBox && !savedThinkItem._thinkBox.classList.contains('open'), 'saved think box starts collapsed');
+  savedThinkItem._thinkBox._head.onclick();
+  assert(savedThinkItem._thinkBox.classList.contains('open'), 'clicking think-head expands saved think');
+  assert.equal(run("openThinks.has('saved-th:think')"), true, 'expanded think state persists across rerenders');
+  const rerenderedThink = run("renderItem({type:'bot',text:'정답',status:'completed',complete:true,request_id:'saved-th',tools:[],meta:{think:'저장된 생각'}})");
+  assert(rerenderedThink._thinkBox.classList.contains('open'));
+
+  server.requests.length = 0;
+  elements.get('#thinkMode').onchange({target: {value: 'on'}});
+  await tick();
+  assert.equal(server.requests.find(r => r.url === '/api/settings').body.settings.think, 'on', 'thinkMode selector posts to /api/settings');
 
   // 여러 400M 모델(best/last/gguf)이 최신순으로 보이고 정리된 이름과 형식 배지가 표시된다.
   run('applyState(' + JSON.stringify({
