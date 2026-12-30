@@ -97,7 +97,8 @@ def resolve_data_sources(data_arg, hf_repo='', hf_cache_dir=''):
 class ShardedBinStream:
     """셔플된 uint16 샤드를 순차 훑으며 exact (epoch, shard_pos, tok_ptr) 재개를 지원한다."""
 
-    def __init__(self, data_spec, block_size, seed=42, preload_ram=False, keep_hf_shards=2):
+    def __init__(self, data_spec, block_size, seed=42, preload_ram=False, keep_hf_shards=2,
+                 init_state=None):
         self.spec = data_spec
         self.block_size = int(block_size)
         self.seed = int(seed)
@@ -112,7 +113,10 @@ class ShardedBinStream:
         self._perm = self._make_perm(0)
         self._cur_arr = None
         self._downloaded = []
-        self._open_current_shard()
+        if init_state:
+            self.load_state_dict(init_state)
+        else:
+            self._open_current_shard()
 
     def _make_perm(self, epoch):
         rng = np.random.default_rng(self.seed + int(epoch) * 1009)

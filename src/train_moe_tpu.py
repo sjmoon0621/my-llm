@@ -9,7 +9,7 @@
       --run /tmp/run_moe_32e_tpu --copy-logs-dir /kaggle/working \
       --hf-data-repo sjmoon21/corpus-v7-20b --hf-cache-dir /tmp/corpus_v7_hf --keep-hf-shards 2 \
       --hf-sync-repo sjmoon21/moe-32e-cpt-ckpts --auto-resume-hf \
-      --block-size 2048 --per-chip-bs 2 --grad-accum 8 --capacity-factor 1.25 --grad-ckpt --save-dtype bf16 \
+      --block-size 2048 --per-chip-bs 1 --grad-accum 16 --capacity-factor 1.25 --capacity-group-size 256 --ce-chunk-size 512 --skip-init-eval --grad-ckpt --save-dtype bf16 \
       --total-tokens 20000000000 --lr 1.5e-4 --min-lr 1.5e-5 --warmup 1000 --re-warmup 50 \
       --decay-frac 0.15 --decay-shape 1-sqrt --max-minutes 490
 
@@ -81,8 +81,55 @@ def patch_model_for_tpu(model):
         model.freqs_cis = torch.view_as_real(model.freqs_cis).contiguous()
 
 
-def forward_moe_tpu(model, idx, targets=None, use_ckpt=False, ckpt_fn=None):
-    """XLA-안전 GPTv2MoE 순전파 (그래프 내부 .item()/float() 호출 0회, reentrant grad_ckpt 지원)."""
+def _chunked_ce_and_zloss(head, hidden, targets, chunk_size, z_loss_coef=0.0,
+                          do_ckpt=False, ckpt_fn=None):
+    """(B, L, C) hidden에 대해 청크 단위 Cross-Entropy(+선택 z-loss)를 정확 평균으로 계산한다.
+
+    MTP(L = T-1 = 2047)처럼 chunk_size 배수가 아닌 길이도 `reduction='sum'` 후
+    전체 유효 토큰 수(targets != -100)로 나눠 전체 시퀀스 계산과 수치적으로 일치한다.
+    """
+    B, L, _ = hidden.shape
+    valid = (targets != -100).sum().to(torch.float32).clamp_min(1.0)
+    use_z = z_loss_coef > 0.0
+
+    def _chunk_sum(h_c, t_c):
+        lg = head(h_c).float()
+        ce_s = F.cross_entropy(lg.reshape(-1, lg.size(-1)), t_c.reshape(-1), reduction='sum')
+        if use_z:
+            lz = torch.logsumexp(lg, dim=-1)
+            z_s = (lz ** 2).sum()
+            return ce_s, z_s
+        return ce_s
+
+    if chunk_size <= 0 or chunk_size >= L:
+        if use_z:
+            ce_tot, z_tot = _chunk_sum(hidden, targets)
+            return ce_tot / valid, z_tot / valid
+        return _chunk_sum(hidden, targets) / valid
+
+    ce_tot = None
+    z_tot = None
+    for s in range(0, L, chunk_size):
+        e = min(s + chunk_size, L)
+        h_c = hidden[:, s:e, :]
+        t_c = targets[:, s:e]
+        if do_ckpt and ckpt_fn is not None:
+            res = ckpt_fn(_chunk_sum, h_c, t_c, use_reentrant=True)
+        else:
+            res = _chunk_sum(h_c, t_c)
+        if use_z:
+            cs, zs = res
+            ce_tot = cs if ce_tot is None else (ce_tot + cs)
+            z_tot = zs if z_tot is None else (z_tot + zs)
+        else:
+            ce_tot = res if ce_tot is None else (ce_tot + res)
+    if use_z:
+        return ce_tot / valid, z_tot / valid
+    return ce_tot / valid
+
+
+def forward_moe_tpu(model, idx, targets=None, use_ckpt=False, ckpt_fn=None, ce_chunk_size=512):
+    """XLA-안전 GPTv2MoE 순전파 (그래프 내부 .item()/float() 호출 0회, 청크 CE + reentrant grad_ckpt)."""
     B, T = idx.shape
     x = model.tok_emb(idx)
     f = model.freqs_cis[:T]
@@ -103,11 +150,23 @@ def forward_moe_tpu(model, idx, targets=None, use_ckpt=False, ckpt_fn=None):
         rz_list.append(rz_t)
         aux_list.append(aux_t)
 
-    logits = model.head(model.norm_f(x))
+    h_out = model.norm_f(x)
     if targets is None:
-        return logits, None
+        return model.head(h_out), None
 
-    ce = F.cross_entropy(logits.float().view(B * T, -1), targets.view(B * T))
+    use_z = model.training and model.z_loss > 0
+    if use_z:
+        ce, z_loss_mean = _chunked_ce_and_zloss(
+            model.head, h_out, targets, ce_chunk_size,
+            z_loss_coef=model.z_loss, do_ckpt=do_ckpt, ckpt_fn=ckpt_fn,
+        )
+    else:
+        ce = _chunked_ce_and_zloss(
+            model.head, h_out, targets, ce_chunk_size,
+            z_loss_coef=0.0, do_ckpt=do_ckpt, ckpt_fn=ckpt_fn,
+        )
+        z_loss_mean = None
+
     loss = ce
     zero = ce.detach() * 0.0
     mtp_t = zero
@@ -123,10 +182,9 @@ def forward_moe_tpu(model, idx, targets=None, use_ckpt=False, ckpt_fn=None):
         else:
             z = model.mtp.block(z, f[:T - 1])
         mtp_h = model.mtp.norm_out(z)
-        mtp_logits = model.head(mtp_h)
-        mtp_loss = F.cross_entropy(
-            mtp_logits.float().reshape(-1, mtp_logits.size(-1)),
-            targets[:, 1:].reshape(-1),
+        mtp_loss = _chunked_ce_and_zloss(
+            model.head, mtp_h, targets[:, 1:], ce_chunk_size,
+            z_loss_coef=0.0, do_ckpt=do_ckpt, ckpt_fn=ckpt_fn,
         )
         loss = loss + model.mtp_weight * mtp_loss
         mtp_t = mtp_loss.detach()
@@ -136,9 +194,8 @@ def forward_moe_tpu(model, idx, targets=None, use_ckpt=False, ckpt_fn=None):
     aux_mean = aux_sum / max(len(model.blocks), 1)
 
     if model.training:
-        if model.z_loss > 0:
-            lz = torch.logsumexp(logits.float(), dim=-1)
-            loss = loss + model.z_loss * (lz ** 2).mean()
+        if z_loss_mean is not None:
+            loss = loss + model.z_loss * z_loss_mean
         if model.router_z_loss_coef > 0:
             loss = loss + model.router_z_loss_coef * rz_mean
         if model.aux_loss_coef > 0:
@@ -176,6 +233,51 @@ def shard_model_spmd(model, xs, mesh, world):
     return n_sharded
 
 
+def move_and_shard_model_spmd(model, device, xs, mesh, world, xla_sync=None):
+    """모델을 모듈·블록 단위로 device에 올리고 즉시 SPMD 샤딩해 복제 피크(8.62 GB)를 없앤다."""
+    if xs is None:
+        model.to(device)
+        return 0
+
+    seen_ids = set()
+    n_sharded = 0
+
+    def _place_module(mod):
+        nonlocal n_sharded
+        mod.to(device)
+        for _, p in mod.named_parameters():
+            pid = id(p)
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            spec = _param_sharding_spec(p, world)
+            if spec is not None:
+                xs.mark_sharding(p, mesh, spec)
+                n_sharded += 1
+        if xla_sync is not None:
+            xla_sync()
+
+    for attr in ('tok_emb', 'norm_f', 'head', 'mtp'):
+        sub = getattr(model, attr, None)
+        if sub is not None:
+            _place_module(sub)
+    for blk in model.blocks:
+        _place_module(blk)
+
+    # 샤딩 완료된 파라미터 재순회를 피하기 위해 최상위 비파라미터 버퍼(freqs_cis 등)만 device로 이동
+    for name, buf in list(model.named_buffers(recurse=False)):
+        if buf is not None and buf.device != device:
+            model.register_buffer(
+                name, buf.to(device), persistent=(name not in model._non_persistent_buffers_set),
+            )
+    assert all(p.device == device for p in model.parameters()), (
+        '일부 파라미터가 device로 이동되지 않았습니다'
+    )
+    if xla_sync is not None:
+        xla_sync()
+    return n_sharded
+
+
 def init_and_shard_adamw_spmd(opt, xs, mesh, world):
     """AdamW 상태(exp_avg, exp_avg_sq)를 사전 할당해 파라미터와 동일한 SPMD 샤딩을 적용한다."""
     n_opt_sharded = 0
@@ -198,9 +300,26 @@ def init_and_shard_adamw_spmd(opt, xs, mesh, world):
     return n_opt_sharded
 
 
-def export_model_weights_tpu(model, save_dtype, xm=None):
+def init_and_shard_grads_spmd(model, xs, mesh, world):
+    """p.grad를 사전 할당해 파라미터와 동일한 SPMD 샤딩을 적용한다 (단일 XLA 그래프 유지)."""
+    n_grad_sharded = 0
+    for p in model.parameters():
+        if not p.requires_grad:
+            continue
+        p.grad = torch.zeros_like(p)
+        if xs is not None:
+            spec = _param_sharding_spec(p, world)
+            if spec is not None:
+                xs.mark_sharding(p.grad, mesh, spec)
+                n_grad_sharded += 1
+    return n_grad_sharded
+
+
+def export_model_weights_tpu(model, save_dtype, xm=None, xla_sync=None):
     """XLA/CPU 가중치를 CPU bf16/fp32로 추출한다 (router.weight·expert_bias는 fp32 고정)."""
-    if xm is not None:
+    if xla_sync is not None:
+        xla_sync()
+    elif xm is not None:
         xm.mark_step()
     out = {}
     for k, v in model.state_dict().items():
@@ -268,6 +387,8 @@ def parse_args():
     p.add_argument('--bias-gamma', type=float, default=1e-3)
     p.add_argument('--capacity-factor', type=float, default=1.25)
     p.add_argument('--capacity-group-size', type=int, default=512)
+    p.add_argument('--ce-chunk-size', type=int, default=512,
+                   help='청크 단위 체크포인트 CE 길이 (0=전체 시퀀스, TPU HBM 피크 절감)')
     p.add_argument('--z-loss', type=float, default=0.0)
     p.add_argument('--dropout', type=float, default=0.0)
 
@@ -395,6 +516,8 @@ def main():
     init_moe_meta = {}
     resuming_weights = False
     hf_dl_dir = os.path.join(args.hf_cache_dir, '_ckpts')
+    downloaded_tmp_ckpt = ''
+    downloaded_tmp_dense = ''
 
     resolved_init_moe = args.init_moe
     if not resolved_init_moe and args.resume and os.path.exists(latest_path):
@@ -406,6 +529,7 @@ def main():
             resolved_init_moe = _try_hf_download(
                 args.hf_sync_repo, 'latest_weights.pt', 'model', hf_dl_dir,
             )
+            downloaded_tmp_ckpt = resolved_init_moe
             resuming_weights = True
             say(f'[auto-resume-hf] {args.hf_sync_repo}/latest_weights.pt 다운로드 완료')
             if not args.resume_cursor:
@@ -438,6 +562,12 @@ def main():
         base_meta = {k: m_ck.get(k) for k in ('tokenizer', 'special', 'chars_per_token', 'source_ckpt')}
         del m_ck, sd_in
         gc.collect()
+        if downloaded_tmp_ckpt and os.path.exists(downloaded_tmp_ckpt):
+            try:
+                os.remove(downloaded_tmp_ckpt)
+                say(f'[hf-cleanup] 임시 체크포인트 삭제: {downloaded_tmp_ckpt}')
+            except OSError as e:
+                say(f'[경고] 임시 체크포인트 삭제 실패({downloaded_tmp_ckpt}): {e}')
         if args.resume_cursor or resuming_weights:
             resuming_weights = True
         say(f'[init-moe] {resolved_init_moe} 로드 완료 (decay_only={args.decay_only})')
@@ -448,6 +578,7 @@ def main():
             resolved_dense = _try_hf_download(
                 args.hf_data_repo, 'base_400M/best.pt', 'dataset', hf_dl_dir,
             )
+            downloaded_tmp_dense = resolved_dense
             say(f'[hf-init-dense] {args.hf_data_repo}/base_400M/best.pt 다운로드 완료')
 
         if resolved_dense:
@@ -481,6 +612,12 @@ def main():
         )
         del d_sd
         gc.collect()
+        if downloaded_tmp_dense and os.path.exists(downloaded_tmp_dense):
+            try:
+                os.remove(downloaded_tmp_dense)
+                say(f'[hf-cleanup] 임시 dense 체크포인트 삭제: {downloaded_tmp_dense}')
+            except OSError as e:
+                say(f'[경고] 임시 dense 체크포인트 삭제 실패({downloaded_tmp_dense}): {e}')
         if args.block_size > cfg['block_size']:
             cfg['block_size'] = args.block_size
         model = GPTv2MoE(cfg, drop=args.dropout, init_weights=True)
@@ -490,14 +627,21 @@ def main():
         gc.collect()
         say(f'[init-dense] -> {cfg["n_experts"]}E top-{cfg["top_k"]} (h={cfg["expert_hidden"]}) 업사이클 완료')
 
+    def mem_str():
+        if xm is None:
+            return ''
+        try:
+            m = xm.get_memory_info(device)
+            return f' HBM={m.get("bytes_used", 0)/1e9:.1f}/{m.get("bytes_limit", 0)/1e9:.1f}G(pk {m.get("peak_bytes_used", 0)/1e9:.1f}G)'
+        except Exception:
+            return ''
+
     model.z_loss = float(args.z_loss)
     model.set_static_capacity(True, args.capacity_factor, args.capacity_group_size)
     patch_model_for_tpu(model)
-    model.to(device)
-
-    n_sharded = 0
-    if xs is not None:
-        n_sharded = shard_model_spmd(model, xs, mesh, world)
+    n_sharded = move_and_shard_model_spmd(model, device, xs, mesh, world, xla_sync=xla_sync)
+    if xm is not None:
+        say(f'[hbm-init] after_model_shard{mem_str()}')
 
     pb = model.param_breakdown()
 
@@ -507,9 +651,27 @@ def main():
         data_arg = prepare_tiny_data(args.run, args.block_size, vocab_size=cfg['vocab_size'])
 
     data_spec = resolve_data_sources(data_arg, args.hf_data_repo, args.hf_cache_dir)
+
+    # 재개 커서를 스트림 생성 전에 먼저 해석해 미사용 shard 0 선다운로드를 막는다
+    cur_meta = {}
+    has_resume_meta = bool(resolved_init_moe and (args.resume_cursor or resuming_weights))
+    if has_resume_meta:
+        cur_meta = init_moe_meta
+        if args.resume_cursor and args.resume_cursor != 'auto' and os.path.exists(args.resume_cursor):
+            with open(args.resume_cursor, encoding='utf-8') as cf:
+                cur_meta = json.load(cf)
+        elif not cur_meta.get('stream') and args.auto_resume_hf and args.hf_sync_repo:
+            try:
+                js_p = _try_hf_download(args.hf_sync_repo, 'train_state.json', 'model', hf_dl_dir)
+                with open(js_p, encoding='utf-8') as cf:
+                    cur_meta = json.load(cf)
+            except Exception:
+                pass
+
     stream = ShardedBinStream(
         data_spec, args.block_size, seed=args.seed,
         preload_ram=args.preload_ram, keep_hf_shards=args.keep_hf_shards,
+        init_state=cur_meta.get('stream') if has_resume_meta else None,
     )
 
     B_micro = world * args.per_chip_bs
@@ -541,20 +703,7 @@ def main():
     best_val = float('inf')
     next_snap_tok = args.snap_tokens if args.snap_tokens > 0 else float('inf')
 
-    if resolved_init_moe and (args.resume_cursor or resuming_weights):
-        cur_meta = init_moe_meta
-        if args.resume_cursor and args.resume_cursor != 'auto' and os.path.exists(args.resume_cursor):
-            with open(args.resume_cursor, encoding='utf-8') as cf:
-                cur_meta = json.load(cf)
-        elif not cur_meta.get('stream') and args.auto_resume_hf and args.hf_sync_repo:
-            try:
-                js_p = _try_hf_download(args.hf_sync_repo, 'train_state.json', 'model', hf_dl_dir)
-                with open(js_p, encoding='utf-8') as cf:
-                    cur_meta = json.load(cf)
-            except Exception:
-                pass
-        if cur_meta.get('stream'):
-            stream.load_state_dict(cur_meta['stream'])
+    if has_resume_meta:
         if not args.decay_only and cur_meta.get('cum_tokens') is not None:
             cum_tokens = int(cur_meta['cum_tokens'])
             start_step = min(total_steps, cum_tokens // tok_per_step)
@@ -583,6 +732,11 @@ def main():
     n_opt_sharded = init_and_shard_adamw_spmd(opt, xs, mesh, world)
     if xla_sync is not None:
         xla_sync()
+    n_grad_sharded = init_and_shard_grads_spmd(model, xs, mesh, world)
+    if xla_sync is not None:
+        xla_sync()
+    if xm is not None:
+        say(f'[hbm-init] after_opt_and_grad_shard{mem_str()}')
 
     dev_type = 'cpu' if args.cpu else 'xla'
     compiles = (lambda: (met.metric_data('CompileTime') or [0])[0]) if met is not None else (lambda: 0)
@@ -595,15 +749,6 @@ def main():
             xs.mark_sharding(yb, mesh, ('fsdp', None))
         return xb, yb
 
-    def mem_str():
-        if xm is None:
-            return ''
-        try:
-            m = xm.get_memory_info(device)
-            return f' HBM={m.get("bytes_used", 0)/1e9:.1f}/{m.get("bytes_limit", 0)/1e9:.1f}G(pk {m.get("peak_bytes_used", 0)/1e9:.1f}G)'
-        except Exception:
-            return ''
-
     def eval_set(batches_list):
         if not batches_list:
             return float('nan')
@@ -613,7 +758,7 @@ def main():
             for xb_c, yb_c in batches_list:
                 xb, yb = put_batch(xb_c, yb_c)
                 with torch.autocast(dev_type, dtype=torch.bfloat16):
-                    _, st = forward_moe_tpu(model, xb, yb, use_ckpt=False)
+                    _, st = forward_moe_tpu(model, xb, yb, use_ckpt=False, ce_chunk_size=args.ce_chunk_size)
                 tot = tot + st['ce']
                 if xla_sync is not None:
                     xla_sync()
@@ -641,19 +786,21 @@ def main():
 
     def upload_hf(local_p, rfilename):
         if not args.hf_sync_repo:
-            return
+            return False
         try:
             from huggingface_hub import HfApi
             api = HfApi(token=os.environ.get('HF_TOKEN') or None)
             api.upload_file(path_or_fileobj=local_p, path_in_repo=rfilename,
                             repo_id=args.hf_sync_repo, repo_type='model')
+            return True
         except Exception as e:
             say(f'  [경고] HF 업로드 건너뜀({rfilename}): {e}')
+            return False
 
     def save_weights_ckpt(fname, step_now, tok_now, val_v7_loss, val_v6_loss):
         path = os.path.join(args.run, fname)
         tmp = path + '.tmp'
-        sd_cpu = export_model_weights_tpu(model, args.save_dtype, xm=xm)
+        sd_cpu = export_model_weights_tpu(model, args.save_dtype, xm=xm, xla_sync=xla_sync)
         payload = {
             **base_meta,
             'cfg': dict(model.cfg),
@@ -672,15 +819,18 @@ def main():
         os.replace(tmp, path)
         write_train_state(step_now, tok_now, val_v7_loss, val_v6_loss)
         say(f'  저장: {path} (step {step_now}, {tok_now/1e9:.3f}B tok, {os.path.getsize(path)/1e6:.1f} MB)')
-        upload_hf(path, fname)
+        uploaded = upload_hf(path, fname)
         upload_hf(state_json_path, 'train_state.json')
+        if args.hf_sync_repo and uploaded and fname not in ('latest_weights.pt', 'final.pt'):
+            os.remove(path)
+            say(f'  로컬 스냅샷 정리(HF 업로드 확인): {path}')
         sync_logs_dir()
         return sd_cpu
 
-    say(f'# {time.strftime("%Y-%m-%d %H:%M")} | {args.run} | dev={dev_type}×{world} (sharded={n_sharded}, opt_sharded={n_opt_sharded}) | '
+    say(f'# {time.strftime("%Y-%m-%d %H:%M")} | {args.run} | dev={dev_type}×{world} (sharded={n_sharded}, opt_sharded={n_opt_sharded}, grad_sharded={n_grad_sharded}) | '
         f'train={pb["total_params"]/1e6:.2f}M infer={pb["infer_total_params"]/1e6:.2f}M active={pb["active_params"]/1e6:.2f}M | '
         f'{B_micro}×{args.grad_accum}×T{args.block_size}={tok_per_step:,} tok/st | steps={start_step}->{total_steps} | '
-        f'CF={args.capacity_factor} S={args.capacity_group_size} WSD warmup={args.warmup} decay@{decay_start} ({args.decay_shape})')
+        f'CF={args.capacity_factor} S={args.capacity_group_size} ce_chunk={args.ce_chunk_size} WSD warmup={args.warmup} decay@{decay_start} ({args.decay_shape})')
     sync_logs_dir()
 
     # ── 4. 학습 루프 ──────────────────────────────────────────────────────────
@@ -698,6 +848,10 @@ def main():
     ce_acc = []
     mtp_acc = []
     saved_stable = (start_step >= decay_start)
+    best_ckpt_saved = (
+        os.path.exists(os.path.join(args.run, 'best.pt'))
+        or (resuming_weights and math.isfinite(best_val))
+    )
     re_warmup_steps = args.re_warmup if resuming_weights else 0
     session_steps = 0
     last_drop_frac = 0.0
@@ -710,23 +864,30 @@ def main():
         for pg in opt.param_groups:
             pg['lr'] = lr_now
 
-        # XLA 그래프 단일화: 전/후 모두 set_to_none=True로 통일해 grad 상주 메모리 제거
-        opt.zero_grad(set_to_none=True)
-        step_ce = torch.zeros((), device=device)
-        step_mtp = torch.zeros((), device=device)
+        # init_and_shard_grads_spmd 및 직전 스텝 말미 zero_grad + xla_sync()로 이미 0이므로
+        # 여기서 중복 zero_grad를 부르지 않아 micro-batch 0과 1~N-1을 단일 XLA 그래프로 유지한다.
+        mb_ce = []
+        mb_mtp = []
 
         for _ in range(args.grad_accum):
             xb_c, yb_c = stream.next_batch(B_micro)
             xb, yb = put_batch(xb_c, yb_c)
             with torch.autocast(dev_type, dtype=torch.bfloat16):
-                loss, st = forward_moe_tpu(model, xb, yb, use_ckpt=args.grad_ckpt, ckpt_fn=ckpt_fn)
+                loss, st = forward_moe_tpu(
+                    model, xb, yb, use_ckpt=args.grad_ckpt, ckpt_fn=ckpt_fn,
+                    ce_chunk_size=args.ce_chunk_size,
+                )
             (loss / args.grad_accum).backward()
-            step_ce = step_ce + st['ce'] / args.grad_accum
-            step_mtp = step_mtp + st['mtp'] / args.grad_accum
+            mb_ce.append(st['ce'])
+            mb_mtp.append(st['mtp'])
             if xla_sync is not None and args.grad_accum > 1:
                 xla_sync()
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        step_ce = torch.stack(mb_ce).mean()
+        step_mtp = torch.stack(mb_mtp).mean()
+
+        # XLA에서 foreach=True는 임시 텐서/그래프 폭발을 유발할 수 있어 foreach=False로 고정
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, foreach=False)
         opt.step()
 
         # Aux-Loss-Free 동적 바이어스 갱신 / Decay 구간 b -> 0 선형 Cooldown
@@ -736,7 +897,7 @@ def main():
             rem = total_steps - step
             model.decay_expert_biases((rem - 1) / rem)
 
-        opt.zero_grad(set_to_none=True)
+        opt.zero_grad(set_to_none=False)
         if xla_sync is not None:
             xla_sync()
 
@@ -798,9 +959,10 @@ def main():
                 save_weights_ckpt('stable.pt', cur_step, cum_tokens, last_v7, last_v6)
                 saved_stable = True
             if (math.isnan(best_val) or last_v7 <= best_val
-                    or not os.path.exists(os.path.join(args.run, 'best.pt'))):
+                    or not best_ckpt_saved):
                 best_val = last_v7 if math.isnan(best_val) else min(best_val, last_v7)
                 save_weights_ckpt('best.pt', cur_step, cum_tokens, last_v7, last_v6)
+                best_ckpt_saved = True
 
         if args.snap_tokens > 0 and cum_tokens >= next_snap_tok and cur_step < total_steps:
             save_weights_ckpt(f'snap_{cum_tokens/1e9:.2f}B.pt', cur_step, cum_tokens, last_v7, last_v6)

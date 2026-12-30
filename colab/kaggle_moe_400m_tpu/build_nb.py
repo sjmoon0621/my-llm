@@ -73,7 +73,7 @@ def make_code_cell(code):
 CELL0_MD = r"""# 400M → 32E Top-4 + MTP MoE CPT (Kaggle TPU v5e-8 SPMD)
 
 - **Architecture:** `base_400M` (`26L, C=1024, 16Q/4KV, QK-Norm, SwiGLU`) → Fine-Grained `32E Top-4 (h_exp=768, α=4.0) + MTP (+1 head, λ=0.1)` = `2.155B train / 2.140B infer / 0.422B active`
-- **Static XLA Dispatch:** `GShard per-group einsum (S=512, CF=1.25)` with SPMD FSDP sharding (`4 experts/chip` across 8×TPU v5e = `128 GB HBM`)
+- **Static XLA Dispatch:** `GShard per-group einsum (S=256, CF=1.25, ce_chunk=512)` with SPMD FSDP sharding (`4 experts/chip` across 8×TPU v5e = `128 GB HBM`, pre-sharded grads & AdamW)
 - **Cross-Device Handoff (`TPU ↔ molab`):**
   - Data streaming (2 shards cached in `/tmp`): Private HF `sjmoon21/corpus-v7-20b`
   - Weights + stream cursor sync (`latest_weights.pt` 4.3 GB + `train_state.json`): Private HF `sjmoon21/moe-32e-cpt-ckpts`
@@ -143,7 +143,8 @@ common_args = [
     '--per-chip-bs', '1',
     '--grad-accum', '16',
     '--capacity-factor', '1.25',
-    '--capacity-group-size', '512',
+    '--capacity-group-size', '256',
+    '--ce-chunk-size', '512',
     '--skip-init-eval',
     '--grad-ckpt',
     '--save-dtype', 'bf16',
@@ -169,7 +170,7 @@ train_cmd = [
     '--max-minutes', '490',
     *common_args,
 ]
-print('=== Main TPU CPT Training (GShard einsum S=512 CF=1.25 bs1xga16) ===', flush=True)
+print('=== Main TPU CPT Training (GShard einsum S=256 CF=1.25 ce_chunk=512 bs1xga16) ===', flush=True)
 subprocess.run(train_cmd, env=env, check=True)
 
 state_p = '/kaggle/working/train_state.json'
