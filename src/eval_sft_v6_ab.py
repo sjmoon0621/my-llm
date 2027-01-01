@@ -22,6 +22,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bpe import BPE  # noqa: E402
+from model_moe import GPTv2MoE  # noqa: E402
 from model_v2 import GPTv2  # noqa: E402
 from rl.verifiers import (  # noqa: E402
     REFUSAL_RE,
@@ -139,11 +140,33 @@ def score_holdout_item(row, pred_ans):
     return (len(ans) >= 10), 'mt_nonempty'
 
 
-def _apply_rep_pen(logits, recent_ids, rep_pen):
+_DIGIT_MATH_RE = re.compile(r'^[0-9.,+\-*/=()% ]+$')
+
+
+def build_digit_exempt_ids(tok):
+    """단일 토큰 디코딩 문자열이 순수 숫자·연산자로만 이뤄진 토큰 ID 집합을 반환한다."""
+    vocab = getattr(tok, 'vocab', None) or []
+    exempt = set()
+    for i in range(len(vocab)):
+        try:
+            s = tok.decode([i])
+        except Exception:
+            continue
+        if s and _DIGIT_MATH_RE.match(s):
+            exempt.add(i)
+    return frozenset(exempt)
+
+
+def _apply_rep_pen(logits, recent_ids, rep_pen, exempt_ids=None):
     """Keskar 방식 반복 패널티: 최근 창 고유 토큰 id에 양수면 /, 0 이하이면 * 적용."""
     if rep_pen == 1.0 or not recent_ids:
         return logits
-    uniq = sorted(set(recent_ids))
+    uniq_set = set(recent_ids)
+    if exempt_ids:
+        uniq_set.difference_update(exempt_ids)
+    if not uniq_set:
+        return logits
+    uniq = sorted(uniq_set)
     idx = torch.tensor(uniq, dtype=torch.long, device=logits.device)
     vals = logits[idx]
     out = logits.clone()
@@ -170,7 +193,8 @@ def _sample_top_p(logits, temperature, top_p, generator):
 @torch.no_grad()
 def generate_decode(model, tok, prompt_ids, max_new_tokens, block_size, device,
                     forbid_first_id=None, stop_ids=(),
-                    temperature=0.0, top_p=1.0, rep_pen=1.0, rep_window=128, seed=42):
+                    temperature=0.0, top_p=1.0, rep_pen=1.0, rep_window=128, seed=42,
+                    rep_exempt_ids=None, rep_reset_id=None):
     """KV 캐시 기반 디코더 (greedy / 반복 패널티 / top-p 샘플링, block_size 한도 안전)."""
     if not prompt_ids or max_new_tokens <= 0:
         return []
@@ -184,10 +208,13 @@ def generate_decode(model, tok, prompt_ids, max_new_tokens, block_size, device,
     logits, caches = model(x, caches=caches, pos=0)
     pos = len(prompt)
     out = []
+    rep_start = 0
     for step in range(max_new_tokens):
         next_logits = logits[0, -1, :].float()
-        if rep_pen != 1.0 and out:
-            next_logits = _apply_rep_pen(next_logits, out[-rep_window:], rep_pen)
+        if rep_pen != 1.0 and len(out) > rep_start:
+            next_logits = _apply_rep_pen(
+                next_logits, out[rep_start:][-rep_window:], rep_pen, exempt_ids=rep_exempt_ids,
+            )
         if step == 0 and forbid_first_id is not None:
             next_logits = next_logits.clone()
             next_logits[forbid_first_id] = -float('inf')
@@ -196,6 +223,8 @@ def generate_decode(model, tok, prompt_ids, max_new_tokens, block_size, device,
         else:
             nxt = _sample_top_p(next_logits.cpu(), temperature, top_p, gen)
         out.append(nxt)
+        if rep_reset_id is not None and nxt == rep_reset_id:
+            rep_start = len(out)
         if nxt in stop_ids or pos >= block_size:
             break
         if step + 1 < max_new_tokens:
@@ -268,6 +297,10 @@ def main():
     ap.add_argument('--max-new-tokens', type=int, default=256)
     ap.add_argument('--rep-pen', type=float, default=1.0)
     ap.add_argument('--rep-window', type=int, default=128)
+    ap.add_argument('--rep-exempt-digits', action='store_true',
+                    help='순수 숫자·연산자 토큰을 반복 패널티 감점에서 제외')
+    ap.add_argument('--rep-reset-after-think', action='store_true',
+                    help='<|end|> 토큰 이후 반복 패널티 창을 초기화')
     ap.add_argument('--temperature', type=float, default=0.0)
     ap.add_argument('--top-p', type=float, default=1.0)
     ap.add_argument('--seed', type=int, default=42)
@@ -277,16 +310,33 @@ def main():
     args = ap.parse_args()
 
     device = ('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu') if args.device == 'auto' else args.device
-    ck = torch.load(args.ckpt, map_location=device, weights_only=False)
+    ck = torch.load(args.ckpt, map_location='cpu', weights_only=False)
     meta = ck['tokenizer']
     tok = BPE([tuple(m) for m in meta['merges']], list(meta['vocab']))
     special = dict(ck.get('special') or {})
     mode = args.mode or ('auto' if ck.get('think_mode') == 'adaptive' else 'legacy')
 
-    model = GPTv2(ck['cfg'], drop=0.0).to(device)
-    model.load_state_dict(ck['model'])
+    if ck['cfg'].get('arch') == 'v2_moe':
+        m_cfg = dict(ck['cfg'])
+        m_cfg['use_mtp'] = False
+        m_cfg['mtp_weight'] = 0.0
+        m_cfg['use_static_capacity'] = False
+        model = GPTv2MoE(m_cfg, drop=0.0, init_weights=False)
+        sd = {
+            k: (v.float() if v.is_floating_point() else v)
+            for k, v in ck['model'].items()
+            if not k.startswith('mtp.')
+        }
+        model.load_state_dict(sd, strict=True)
+        model = model.to(device)
+    else:
+        model = GPTv2(ck['cfg'], drop=0.0)
+        model.load_state_dict(ck['model'])
+        model = model.to(device)
     model.eval()
     block_size = ck['cfg']['block_size']
+    rep_exempt_ids = build_digit_exempt_ids(tok) if args.rep_exempt_digits else None
+    rep_reset_id = special.get('end') if args.rep_reset_after_think else None
 
     rows = [json.loads(l) for l in open(args.eval_file, encoding='utf-8') if l.strip()]
     if args.limit > 0:
@@ -305,6 +355,7 @@ def main():
             temperature=args.temperature, top_p=args.top_p,
             rep_pen=args.rep_pen, rep_window=args.rep_window,
             seed=args.seed + idx,
+            rep_exempt_ids=rep_exempt_ids, rep_reset_id=rep_reset_id,
         )
         raw_txt = tok.decode(gen_ids)
         if mode == 'force_on':
@@ -360,6 +411,8 @@ def main():
         'decode': {
             'rep_pen': args.rep_pen,
             'rep_window': args.rep_window,
+            'rep_exempt_digits': args.rep_exempt_digits,
+            'rep_reset_after_think': args.rep_reset_after_think,
             'temperature': args.temperature,
             'top_p': args.top_p,
             'seed': args.seed,

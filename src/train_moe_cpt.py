@@ -35,6 +35,7 @@ import gc
 import json
 import math
 import os
+import shutil
 import sys
 import time
 
@@ -338,6 +339,7 @@ def parse_args():
     p.add_argument('--init-dense', default='', help='base_400M Dense 체크포인트 (메모리 내 Upcycling)')
     p.add_argument('--init-moe', default='', help='기존 MoE 체크포인트 (--decay-only 분기 등)')
     p.add_argument('--resume', action='store_true', help='<run>/last.pt에서 이어달리기')
+    p.add_argument('--auto-resume-hf', action='store_true', help='HF sync repo의 latest_weights.pt 존재 시 자동 재개')
     p.add_argument('--resume-cursor', default='', help="'auto'(--init-moe 내부 커서) 또는 train_state.json 경로")
     p.add_argument('--re-warmup', type=int, default=50, help='가중치 전용 이어달리기(fresh AdamW) 시 초기 재워밍업 스텝 수')
     p.add_argument('--drop-mtp', action='store_true', help='--init-moe 로드 시 MTP 헤드 제외')
@@ -398,6 +400,15 @@ def parse_args():
     return p.parse_args()
 
 
+def _try_hf_download(repo_id, filename, repo_type, local_dir):
+    from huggingface_hub import hf_hub_download
+    tok = os.environ.get('HF_TOKEN') or None
+    return hf_hub_download(
+        repo_id=repo_id, filename=filename, repo_type=repo_type,
+        local_dir=local_dir, token=tok,
+    )
+
+
 def main():
     args = parse_args()
     os.makedirs(args.run, exist_ok=True)
@@ -449,7 +460,28 @@ def main():
     # ── 1. 모델 로드 / 초기화 / 재개 ─────────────────────────────────────────
     resume_ck = None
     init_moe_meta = {}
-    if args.resume and os.path.exists(last_path):
+    resuming_weights = False
+    hf_dl_dir = os.path.join(args.hf_cache_dir, '_ckpts')
+    downloaded_tmp_ckpt = ''
+    downloaded_tmp_dense = ''
+
+    has_local_resume = bool(args.resume and os.path.exists(last_path))
+    resolved_init_moe = '' if has_local_resume else args.init_moe
+    if not has_local_resume and not resolved_init_moe and args.auto_resume_hf and args.hf_sync_repo:
+        try:
+            os.makedirs(hf_dl_dir, exist_ok=True)
+            resolved_init_moe = _try_hf_download(
+                args.hf_sync_repo, 'latest_weights.pt', 'model', hf_dl_dir,
+            )
+            downloaded_tmp_ckpt = resolved_init_moe
+            resuming_weights = True
+            say(f'[auto-resume-hf] {args.hf_sync_repo}/latest_weights.pt 다운로드 완료')
+            if not args.resume_cursor:
+                args.resume_cursor = 'auto'
+        except Exception as e:
+            say(f'[auto-resume-hf] 원격 체크포인트 없음 또는 미확인({e}) -> 신규 초기화 진행')
+
+    if has_local_resume:
         resume_ck = torch.load(last_path, map_location='cpu', weights_only=False)
         cfg = dict(resume_ck['cfg'])
         cfg['use_static_capacity'] = False
@@ -457,35 +489,8 @@ def main():
         raw_model.load_state_dict(resume_ck['model'])
         base_meta = {k: resume_ck.get(k) for k in ('tokenizer', 'special', 'chars_per_token', 'source_ckpt')}
         say(f"[resume] {last_path} 로드 완료 (step={resume_ck['step']}, tok={resume_ck['cum_tokens']:,})")
-    elif args.init_dense:
-        d_ck = torch.load(args.init_dense, map_location='cpu', weights_only=False)
-        moe_sd, cfg = upcycle_state_dict(
-            d_ck['model'], d_ck['cfg'],
-            n_experts=args.n_experts, top_k=args.top_k, h_exp=args.h_exp,
-            w_down_scale=args.w_down_scale, pad_noise=args.pad_noise,
-            core_noise=args.core_noise, router_std=args.router_std, seed=args.seed,
-            use_mtp=args.use_mtp, mtp_weight=args.mtp_weight if args.use_mtp else 0.0,
-            aux_loss_coef=args.aux_coef, router_z_loss_coef=args.router_z_coef,
-        )
-        base_meta = {
-            'tokenizer': d_ck.get('tokenizer'),
-            'special': d_ck.get('special'),
-            'chars_per_token': d_ck.get('chars_per_token'),
-            'source_ckpt': args.init_dense,
-        }
-        del d_ck
-        gc.collect()
-        if args.block_size > cfg['block_size']:
-            cfg['block_size'] = args.block_size
-        cfg['use_static_capacity'] = False
-        raw_model = GPTv2MoE(cfg, drop=args.dropout, init_weights=True)
-        res = raw_model.load_state_dict(moe_sd, strict=False)
-        assert not res.unexpected_keys and all(k.startswith('mtp.') for k in res.missing_keys), res
-        del moe_sd
-        gc.collect()
-        say(f"[init-dense] {args.init_dense} -> {cfg['n_experts']}E top-{cfg['top_k']} (h={cfg['expert_hidden']}) 업사이클 완료")
-    elif args.init_moe:
-        m_ck = torch.load(args.init_moe, map_location='cpu', weights_only=False)
+    elif resolved_init_moe:
+        m_ck = torch.load(resolved_init_moe, map_location='cpu', weights_only=False)
         cfg = dict(m_ck['cfg'])
         cfg['use_static_capacity'] = False
         if args.drop_mtp:
@@ -507,9 +512,56 @@ def main():
         base_meta = {k: m_ck.get(k) for k in ('tokenizer', 'special', 'chars_per_token', 'source_ckpt')}
         del m_ck, sd_in
         gc.collect()
-        say(f"[init-moe] {args.init_moe} 로드 완료 (decay_only={args.decay_only})")
+        if downloaded_tmp_ckpt and os.path.exists(downloaded_tmp_ckpt):
+            try:
+                os.remove(downloaded_tmp_ckpt)
+                say(f'[hf-cleanup] 임시 체크포인트 삭제: {downloaded_tmp_ckpt}')
+            except OSError as e:
+                say(f'[경고] 임시 체크포인트 삭제 실패({downloaded_tmp_ckpt}): {e}')
+        say(f"[init-moe] {resolved_init_moe} 로드 완료 (decay_only={args.decay_only})")
     else:
-        raise ValueError('--init-dense, --init-moe, 또는 --resume 중 하나가 필요합니다')
+        resolved_dense = args.init_dense
+        if not resolved_dense and args.hf_data_repo:
+            os.makedirs(hf_dl_dir, exist_ok=True)
+            resolved_dense = _try_hf_download(
+                args.hf_data_repo, 'base_400M/best.pt', 'dataset', hf_dl_dir,
+            )
+            downloaded_tmp_dense = resolved_dense
+            say(f'[hf-init-dense] {args.hf_data_repo}/base_400M/best.pt 다운로드 완료')
+        if not resolved_dense:
+            raise ValueError('--init-dense, --init-moe, --hf-data-repo, 또는 --resume 중 하나가 필요합니다')
+        d_ck = torch.load(resolved_dense, map_location='cpu', weights_only=False)
+        moe_sd, cfg = upcycle_state_dict(
+            d_ck['model'], d_ck['cfg'],
+            n_experts=args.n_experts, top_k=args.top_k, h_exp=args.h_exp,
+            w_down_scale=args.w_down_scale, pad_noise=args.pad_noise,
+            core_noise=args.core_noise, router_std=args.router_std, seed=args.seed,
+            use_mtp=args.use_mtp, mtp_weight=args.mtp_weight if args.use_mtp else 0.0,
+            aux_loss_coef=args.aux_coef, router_z_loss_coef=args.router_z_coef,
+        )
+        base_meta = {
+            'tokenizer': d_ck.get('tokenizer'),
+            'special': d_ck.get('special'),
+            'chars_per_token': d_ck.get('chars_per_token'),
+            'source_ckpt': resolved_dense,
+        }
+        del d_ck
+        gc.collect()
+        if downloaded_tmp_dense and os.path.exists(downloaded_tmp_dense):
+            try:
+                os.remove(downloaded_tmp_dense)
+                say(f'[hf-cleanup] 임시 dense 체크포인트 삭제: {downloaded_tmp_dense}')
+            except OSError as e:
+                say(f'[경고] 임시 dense 체크포인트 삭제 실패({downloaded_tmp_dense}): {e}')
+        if args.block_size > cfg['block_size']:
+            cfg['block_size'] = args.block_size
+        cfg['use_static_capacity'] = False
+        raw_model = GPTv2MoE(cfg, drop=args.dropout, init_weights=True)
+        res = raw_model.load_state_dict(moe_sd, strict=False)
+        assert not res.unexpected_keys and all(k.startswith('mtp.') for k in res.missing_keys), res
+        del moe_sd
+        gc.collect()
+        say(f"[init-dense] {resolved_dense} -> {cfg['n_experts']}E top-{cfg['top_k']} (h={cfg['expert_hidden']}) 업사이클 완료")
 
     raw_model.to(device)
     if args.grad_ckpt:
@@ -524,8 +576,30 @@ def main():
 
     # ── 2. 데이터 스트림 & 검증셋 ───────────────────────────────────────────
     data_spec = resolve_data_sources(args.data, args.hf_data_repo, args.hf_cache_dir)
+
+    # 재개 커서를 스트림 생성 전에 먼저 해석해 미사용 shard 0 선다운로드를 막는다
+    cur_meta = {}
+    has_resume_meta = bool(resume_ck is None and resolved_init_moe and (args.resume_cursor or resuming_weights))
+    if has_resume_meta:
+        cur_meta = init_moe_meta
+        if args.resume_cursor and args.resume_cursor != 'auto' and os.path.exists(args.resume_cursor):
+            with open(args.resume_cursor, encoding='utf-8') as cf:
+                cur_meta = json.load(cf)
+        elif not cur_meta.get('stream') and args.auto_resume_hf and args.hf_sync_repo:
+            try:
+                js_p = _try_hf_download(args.hf_sync_repo, 'train_state.json', 'model', hf_dl_dir)
+                with open(js_p, encoding='utf-8') as cf:
+                    cur_meta = json.load(cf)
+            except Exception:
+                pass
+
+    init_stream_state = (
+        resume_ck.get('stream') if resume_ck is not None
+        else (cur_meta.get('stream') if has_resume_meta else None)
+    )
     stream = ShardedBinStream(data_spec, args.block_size, seed=args.seed,
-                              preload_ram=args.preload_ram, keep_hf_shards=args.keep_hf_shards)
+                              preload_ram=args.preload_ram, keep_hf_shards=args.keep_hf_shards,
+                              init_state=init_stream_state)
     val_v7 = fixed_val_batches(data_spec['val_path'], args.block_size, args.bs, args.eval_windows, seed=777001)
     val_v6 = fixed_val_batches(args.val_v6, args.block_size, args.bs, args.eval_windows, seed=777002)
 
@@ -550,7 +624,6 @@ def main():
         opt.load_state_dict(resume_ck['opt'])
         if scaler is not None and resume_ck.get('scaler') is not None:
             scaler.load_state_dict(resume_ck['scaler'])
-        stream.load_state_dict(resume_ck['stream'])
         start_step = int(resume_ck['step'])
         cum_tokens = int(resume_ck['cum_tokens'])
         best_val = float(resume_ck.get('best_val', float('inf')))
@@ -561,14 +634,7 @@ def main():
             torch.cuda.set_rng_state(resume_ck['cuda_rng'], device)
         del resume_ck
         gc.collect()
-    elif args.resume_cursor:
-        if args.resume_cursor == 'auto':
-            cur_meta = init_moe_meta
-        else:
-            with open(args.resume_cursor, encoding='utf-8') as cf:
-                cur_meta = json.load(cf)
-        if cur_meta.get('stream'):
-            stream.load_state_dict(cur_meta['stream'])
+    elif has_resume_meta:
         if not args.decay_only and cur_meta.get('cum_tokens') is not None:
             cum_tokens = int(cur_meta['cum_tokens'])
             start_step = min(total_steps, cum_tokens // tok_per_step)
@@ -578,7 +644,7 @@ def main():
                 next_snap_tok = float(cur_meta['next_snap_tok'])
             while args.snap_tokens > 0 and next_snap_tok <= cum_tokens:
                 next_snap_tok += args.snap_tokens
-        say(f"[resume-cursor] source={args.resume_cursor} stream={stream.state_dict()} "
+        say(f"[resume-cursor] source={args.resume_cursor or 'auto'} stream={stream.state_dict()} "
             f"cum_tokens={cum_tokens:,} start_step={start_step}/{total_steps} re_warmup={args.re_warmup}")
 
     dev_name = torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'
@@ -590,23 +656,41 @@ def main():
     state_json_path = os.path.join(args.run, 'train_state.json')
 
     def write_train_state(step_now, tok_now, val_v7_loss=None, val_v6_loss=None):
-        bv = float(best_val)
+        def _fin(v):
+            if v is None:
+                return None
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+
         st_payload = {
             'step': int(step_now),
             'cum_tokens': int(tok_now),
-            'best_val': None if math.isnan(bv) else bv,
-            'next_snap_tok': None if math.isinf(next_snap_tok) else float(next_snap_tok),
+            'best_val': _fin(best_val),
+            'next_snap_tok': _fin(next_snap_tok),
             'stream': stream.state_dict(),
-            'last_val_v7': None if (val_v7_loss is None or math.isnan(float(val_v7_loss))) else float(val_v7_loss),
-            'last_val_v6': None if (val_v6_loss is None or math.isnan(float(val_v6_loss))) else float(val_v6_loss),
+            'last_val_v7': _fin(val_v7_loss),
+            'last_val_v6': _fin(val_v6_loss),
             'source_device': 'cuda' if device.type == 'cuda' else 'cpu',
             'updated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         }
         tmp_j = state_json_path + '.tmp'
         with open(tmp_j, 'w', encoding='utf-8') as jf:
-            json.dump(st_payload, jf, indent=2)
+            json.dump(st_payload, jf, indent=2, allow_nan=False)
         os.replace(tmp_j, state_json_path)
         return state_json_path
+
+    def upload_hf(local_p, rfilename):
+        if not args.hf_sync_repo:
+            return False
+        try:
+            from huggingface_hub import HfApi
+            api = HfApi(token=os.environ.get('HF_TOKEN') or None)
+            api.upload_file(path_or_fileobj=local_p, path_in_repo=rfilename,
+                            repo_id=args.hf_sync_repo, repo_type='model')
+            return True
+        except Exception as e:
+            say(f'  [경고] HF 업로드 건너뜀({rfilename}): {e}')
+            return False
 
     def save_weights_ckpt(fname, step_now, tok_now, val_v7_loss, val_v6_loss):
         path = os.path.join(args.run, fname)
@@ -629,18 +713,16 @@ def main():
         }
         torch.save(payload, tmp)
         os.replace(tmp, path)
-        write_train_state(step_now, tok_now, val_v7_loss, val_v6_loss)
+        if fname in ('latest_weights.pt', 'final.pt'):
+            write_train_state(step_now, tok_now, val_v7_loss, val_v6_loss)
         say(f'  저장: {path} (step {step_now}, {tok_now/1e9:.3f}B tok, {os.path.getsize(path)/1e6:.1f} MB)')
-        if args.hf_sync_repo:
-            try:
-                from huggingface_hub import HfApi
-                api = HfApi(token=os.environ.get('HF_TOKEN') or None)
-                api.upload_file(path_or_fileobj=path, path_in_repo=fname,
-                                repo_id=args.hf_sync_repo, repo_type='model')
-                api.upload_file(path_or_fileobj=state_json_path, path_in_repo='train_state.json',
-                                repo_id=args.hf_sync_repo, repo_type='model')
-            except Exception as e:
-                say(f'  [경고] HF 업로드 건너뜀({fname}): {e}')
+        uploaded = upload_hf(path, fname)
+        if fname == 'latest_weights.pt' and args.hf_sync_repo:
+            if uploaded:
+                if not upload_hf(state_json_path, 'train_state.json'):
+                    say(f'  [경고] {fname} 업로드 성공했으나 train_state.json 업로드 실패 — 원격 커서가 구버전일 수 있음')
+            else:
+                say(f'  [경고] {fname} 업로드 실패로 원격 train_state.json 업로드 생략 (커서 불일치 방지)')
         return payload['model']
 
     def save_resume_ckpt(step_now, tok_now, best_v, next_sn):
@@ -677,7 +759,12 @@ def main():
     last_v7 = best_val
     last_v6 = float('nan')
     saved_stable = (start_step >= decay_start)
-    re_warmup_steps = args.re_warmup if (args.init_moe and args.resume_cursor) else 0
+    best_ckpt_saved = (
+        os.path.exists(os.path.join(args.run, 'best.pt'))
+        or (has_resume_meta and math.isfinite(best_val))
+        or (start_step > 0 and math.isfinite(best_val))
+    )
+    re_warmup_steps = args.re_warmup if has_resume_meta else 0
 
     for step in range(start_step, total_steps):
         mult = wsd_lr_mult(step, total_steps, args.warmup, decay_start, args.decay_shape, args.decay_only)
@@ -761,9 +848,10 @@ def main():
                 save_weights_ckpt('stable.pt', cur_step, cum_tokens, last_v7, last_v6)
                 saved_stable = True
             if (math.isnan(best_val) or last_v7 <= best_val
-                    or not os.path.exists(os.path.join(args.run, 'best.pt'))):
+                    or not best_ckpt_saved):
                 best_val = last_v7 if math.isnan(best_val) else min(best_val, last_v7)
                 save_weights_ckpt('best.pt', cur_step, cum_tokens, last_v7, last_v6)
+                best_ckpt_saved = True
 
         if cum_tokens >= next_snap_tok and cur_step < total_steps:
             save_weights_ckpt(f'snap_{cum_tokens/1e9:.2f}B.pt', cur_step, cum_tokens, last_v7, last_v6)
@@ -785,6 +873,15 @@ def main():
 
     # ── 4. 최종 저장 & GGUF(qwen3moe) 호환 자가 검증 ─────────────────────────
     final_sd = save_weights_ckpt('final.pt', total_steps, cum_tokens, last_v7, last_v6)
+    latest_path = os.path.join(args.run, 'latest_weights.pt')
+    shutil.copy2(os.path.join(args.run, 'final.pt'), latest_path)
+    latest_ok = upload_hf(latest_path, 'latest_weights.pt')
+    if args.hf_sync_repo:
+        if latest_ok:
+            if not upload_hf(state_json_path, 'train_state.json'):
+                say('  [경고] latest_weights.pt 업로드 성공했으나 train_state.json 업로드 실패 — 원격 커서가 구버전일 수 있음')
+        else:
+            say('  [경고] latest_weights.pt 업로드 실패로 원격 train_state.json 업로드 생략 (커서 불일치 방지)')
     max_b_end = max((float(b.ffn.expert_bias.abs().max()) for b in raw_model.blocks), default=0.0)
     g_sd = remap_qwen3moe(final_sd, raw_model.cfg)
     gguf_clean = (max_b_end < 1e-4) and (not any('mtp' in k for k in g_sd))
