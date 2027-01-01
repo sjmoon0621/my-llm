@@ -75,10 +75,24 @@ def _ckpt_name(ckpt):
 
 
 class LM:
-    """LM(경로, 장치). 경로가 .gguf면 llama.cpp 엔진(GGUFLM)으로 만들어진다 — 호출부는 구분하지 않는다."""
+    """LM(경로, 장치). .gguf면 GGUFLM(llama.cpp), .mlx 번들 또는 device='mlx'면 MLXLM(순수 MLX)으로 생성된다."""
     def __new__(cls, ckpt=None, *args, **kwargs):
-        if cls is LM and str(ckpt).endswith('.gguf'):
-            cls = GGUFLM
+        if cls is LM and ckpt is not None:
+            s_ckpt = str(ckpt)
+            dev = args[0] if args else kwargs.get('device')
+            is_mlx_dir = (
+                os.path.isdir(s_ckpt)
+                and os.path.isfile(os.path.join(s_ckpt, 'meta.json'))
+                and os.path.isfile(os.path.join(s_ckpt, 'weights.safetensors'))
+            )
+            if s_ckpt.endswith('.gguf'):
+                cls = GGUFLM
+            elif s_ckpt.endswith('.mlx') or is_mlx_dir or dev == 'mlx':
+                try:
+                    from gen_mlx import MLXLM
+                except ImportError as e:
+                    raise ImportError('MLX 백엔드를 쓰려면 mlx 패키지가 필요하다') from e
+                cls = MLXLM
         return super().__new__(cls)
 
     def __init__(self, ckpt, device='cpu'):

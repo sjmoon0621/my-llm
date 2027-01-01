@@ -170,6 +170,16 @@ class FineGrainedMoE(nn.Module):
                 topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-9)
 
         self.last_drop_frac = None
+        if not self.training and N == 1:
+            # 단일 토큰 디코드 fast-path: argsort/패딩 32E bmm 없이 Top-K 전문가만 직접 연산
+            idx = topk_idx[0]                                   # (k,)
+            dt = x_flat.dtype
+            x0 = x_flat[0]                                      # (C,)
+            gate = F.silu(torch.einsum('d,khd->kh', x0, self.w_gate[idx].to(dt)))
+            up = torch.einsum('d,khd->kh', x0, self.w_up[idx].to(dt))
+            y = torch.einsum('kh,kdh->kd', gate * up, self.w_down[idx].to(dt))
+            out = (y * topk_w[0].to(dt).unsqueeze(-1)).sum(dim=0, keepdim=True)
+            return out.view(B, T, C)
         flat_exp = topk_idx.reshape(-1)                             # (N*k,)
         counts = torch.bincount(flat_exp, minlength=self.n_experts) # (E,)
         load = counts.float() / max(N * self.top_k, 1)
