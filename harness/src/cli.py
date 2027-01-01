@@ -85,9 +85,10 @@ def stream(sess, msg, lm):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--ckpt', default=None, help='체크포인트 경로 · 번호 · 이름 일부 (생략하면 기본/최신 모델)')
-    ap.add_argument('--device', default='cpu', choices=['cpu', 'mps'])
+    ap.add_argument('--device', default='cpu', choices=['cpu', 'mps', 'mlx'])
     ap.add_argument('--retriever', default='hybrid', choices=['hybrid', 'bm25'], help='검색기 (기본 hybrid, 없으면 bm25)')
     ap.add_argument('--no-search', action='store_true')
+    ap.add_argument('--no-web', action='store_true', help='웹 검색 비활성화 (기본 on)')
     a = ap.parse_args()
     cfg = _paths.config()
     models_dir = _saved_setting(cfg['db_path'], 'models_dir') or cfg['models_dir']
@@ -96,23 +97,41 @@ def main():
         ckpt = commands.resolve_model(a.ckpt, models_dir)
     else:
         saved = _saved_setting(cfg['db_path'], 'default_ckpt')
-        if saved and os.path.isfile(os.path.abspath(os.path.expanduser(str(saved)))):
+        if saved and commands.is_model_path(os.path.abspath(os.path.expanduser(str(saved)))):
             ckpt = os.path.abspath(os.path.expanduser(str(saved)))
         else:
             ckpt = (commands.models(models_dir) or [DEFAULT_CKPT])[-1]
     lm = LM(ckpt, a.device)
+    saved_web = _saved_setting(cfg['db_path'], 'web_search')
+    web_on = False if a.no_web else (saved_web if isinstance(saved_web, bool) else True)
     search, retriever_name = None, 'off'
     if not a.no_search:
-        search = Search(index_dir)
-        retriever_name = 'bm25'
-        if a.retriever == 'hybrid':
+        local_search = None
+        try:
+            local_search = Search(index_dir)
+            retriever_name = 'bm25'
+        except FileNotFoundError:
+            local_search = None
+        if local_search is not None and a.retriever == 'hybrid':
             try:
                 import retrieve
-                search, retriever_name = retrieve.build_retriever(search, use_rerank=True)
+                local_search, retriever_name = retrieve.build_retriever(local_search, use_rerank=True)
             except Exception:
                 pass
+        if web_on or local_search is not None:
+            try:
+                import retrieve
+                import web_search as web_mod
+                search = retrieve.HybridWebSearch(local_search, web=web_mod.WebSearch(), web_enabled=web_on)
+                if local_search is None:
+                    retriever_name = 'web'
+                elif web_on:
+                    retriever_name += '+web'
+            except Exception:
+                search = local_search
     os.makedirs(os.path.dirname(cfg['db_path']), exist_ok=True)
     sess = Session(lm, search, router=build_router(cfg), organizer=Organizer(cfg['db_path']))
+    sess.web_search = web_on
     sess.rag_min = float(_saved_setting(cfg['db_path'], 'rag_min') or 20.0)
     sess.rag_k = int(_saved_setting(cfg['db_path'], 'rag_k') or 2)
     saved_comp = _saved_setting(cfg['db_path'], 'rag_compress')

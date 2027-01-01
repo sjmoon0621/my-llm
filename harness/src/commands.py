@@ -20,6 +20,7 @@ COMMANDS = [
     ('k', '<n>', 'search 지문 개수'),
     ('compress', '<n>', '검색 문단 압축 문장 수 (0=원문 전체)'),
     ('assist', 'on|off', 'auto 모드 자동 검색 보조'),
+    ('web', 'on|off', '웹 검색 (실시간·로컬 폴백, 기본 on)'),
     ('think', 'auto|on|off', '추론(<|think|>) 모드 설정 (<|think|> 지원 모델)'),
     ('system', '[지침|off]', 'system 프롬프트 설정 (<|system|> 지원 모델)'),
     ('hist', '<n>', '모델에 넣는 이전 턴 수 (run24는 0 권장)'),
@@ -48,6 +49,7 @@ HELP = """/help              이 도움말
 /k <n>             search 지문 개수 (현재 {rag_k})
 /compress <n>      검색 문단 압축 문장 수, 0=원문 전체 (현재 {rag_compress})
 /assist on|off     auto 모드 자동 검색 보조 (현재 {search_assist})
+/web on|off        웹 검색 (실시간·로컬 폴백, 현재 {web_search})
 /think auto|on|off 추론(<|think|>) 모드 (현재 {think})
 /system [지침|off] system 프롬프트 설정 (현재 {system_summary})
 /hist <n>          모델에 넣는 이전 턴 수 (현재 {keep_turns}; run24는 단일 턴 학습이라 0 권장)
@@ -65,6 +67,7 @@ def state(sess, lm, models_dir=None):
                 models=models(models_dir),
                 tools=dict(sess.tools), rag_min=sess.rag_min, rag_k=sess.rag_k,
                 rag_compress=sess.rag_compress, search_assist=sess.search_assist,
+                web_search=bool(getattr(sess, 'web_search', True)),
                 think=getattr(sess, 'think', 'off'), supports_think=supports_think,
                 system_prompt=sys_prompt, supports_system=supports_sys,
                 system_summary=(sys_prompt[:24] + '…' if len(sys_prompt) > 24 else (sys_prompt or '없음')),
@@ -76,12 +79,30 @@ def _ggufs(pattern):
     return [p for p in glob.glob(pattern) if os.path.exists(os.path.splitext(p)[0] + '.meta.json')]
 
 
+def is_model_path(path):
+    """단일 모델 파일(.pt/.gguf) 또는 유효한 .mlx 번들 디렉토리인지 확인한다."""
+    if not path:
+        return False
+    if os.path.isfile(path):
+        return True
+    return (os.path.isdir(path)
+            and os.path.isfile(os.path.join(path, 'meta.json'))
+            and os.path.isfile(os.path.join(path, 'weights.safetensors')))
+
+
+def _mlx_bundles(pattern):
+    """meta.json + weights.safetensors가 있는 .mlx 번들 디렉토리만 고른다."""
+    return [p for p in glob.glob(pattern) if is_model_path(p)]
+
+
 def _model_sort_key(path):
-    """폴더(런) 순 → 같은 폴더에서는 snap(숫자순)→best/rN_best→last→final 뒤에 .gguf(기본 선택 우선)."""
+    """폴더(런) 순 → 같은 폴더에서는 snap(숫자순)→best/rN_best→last→final 뒤에 .gguf/.mlx."""
     parent = os.path.basename(os.path.dirname(path))
     base = os.path.basename(path)
     low = base.lower()
-    if low.endswith('.gguf'):
+    if low.endswith('.mlx'):
+        rank = (5, 0, low)
+    elif low.endswith('.gguf'):
         rank = (4, 0, low)
     elif low == 'final.pt':
         rank = (3, 0, low)
@@ -99,15 +120,20 @@ def _model_sort_key(path):
 
 
 def models(models_dir=None):
-    """models_dir 안의 체크포인트(.pt · .gguf). 개발 runs에서만 SFT·RL 폴더 필터를 유지한다."""
+    """models_dir 안의 체크포인트(.pt · .gguf · .mlx). 개발 runs에서만 SFT·RL 폴더 필터를 유지한다."""
     d = models_dir or _paths.config()['models_dir']
-    nested = sorted(glob.glob(os.path.join(d, '*/*.pt')) + _ggufs(os.path.join(d, '*/*.gguf')),
+    nested = sorted(glob.glob(os.path.join(d, '*/*.pt'))
+                    + _ggufs(os.path.join(d, '*/*.gguf'))
+                    + _mlx_bundles(os.path.join(d, '*/*.mlx')),
                     key=_model_sort_key)
     dev_runs = not _paths.FROZEN and os.path.realpath(d) == os.path.realpath(os.path.join(_paths.ROOT, 'runs'))
     out = [p for p in nested if not dev_runs or any(
         k in os.path.basename(os.path.dirname(p)).lower() for k in ('sft', 'rlvr', 'rlaif'))]
-    out += sorted(glob.glob(os.path.join(d, '*.pt')) + _ggufs(os.path.join(d, '*.gguf')),
-                  key=lambda p: (1 if p.endswith('.gguf') else 0, os.path.basename(p)))
+    out += sorted(glob.glob(os.path.join(d, '*.pt'))
+                  + _ggufs(os.path.join(d, '*.gguf'))
+                  + _mlx_bundles(os.path.join(d, '*.mlx')),
+                  key=lambda p: (2 if p.endswith('.mlx') else (1 if p.endswith('.gguf') else 0),
+                                 os.path.basename(p)))
     return out
 
 
@@ -152,7 +178,7 @@ def _variant_label(base):
         return '반복루프 억제'
     if stem == 'v4_numbers_terminal_protected':
         return '숫자만 지시'
-    if ext.lower() == '.gguf':
+    if ext.lower() in ('.gguf', '.mlx'):
         parts = []
         ms = _GGUF_STEP.search(stem)
         mr = _GGUF_ROUND.search(stem)
@@ -219,7 +245,7 @@ def resolve_model(spec, models_dir=None):
         os.path.join(models_dir or _paths.config()['models_dir'], expanded),
     ]
     for path in candidates:
-        if os.path.isfile(path):
+        if is_model_path(path):
             return os.path.abspath(path)
     available = models(models_dir)
     if raw.isdigit():
@@ -332,6 +358,14 @@ def apply(line, sess, lm, conversation_id=None, models_dir=None):
                 raise ValueError('사용법: /assist on|off')
             sess.search_assist = args[0] == 'on'
         return lm, '자동 검색 보조 ' + ('on' if sess.search_assist else 'off')
+    if cmd == 'web':
+        if args:
+            if len(args) != 1 or args[0] not in ('on', 'off'):
+                raise ValueError('사용법: /web on|off')
+            sess.web_search = args[0] == 'on'
+            if sess.search is not None and hasattr(sess.search, 'web_enabled'):
+                sess.search.web_enabled = sess.web_search
+        return lm, '웹 검색 ' + ('on' if getattr(sess, 'web_search', True) else 'off')
     if cmd == 'think':
         if args:
             if len(args) != 1 or args[0] not in ('auto', 'on', 'off'):

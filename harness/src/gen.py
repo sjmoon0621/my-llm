@@ -237,10 +237,11 @@ class LM:
     @torch.no_grad()
     def generate(self, ids, n=300, temp=0.7, top_k=50, rep=1.2, stop=None, allow=None,
                  cancel_event=None, stop_state=None, seed_gen=None, min_p=0.0, ban=None,
-                 rep_exempt=None):
+                 rep_exempt=None, allow_fn=None):
         """ids(프롬프트)에 이어 최대 n토큰. 토큰 id를 하나씩 yield. stop 토큰은 내보내지 않는다.
 
         allow: 이 호출 동안 허용할 토큰 id 집합 (None이면 전부). 문법 제약용.
+        allow_fn: step_gen(이번 호출에서 생성된 토큰 리스트) -> 허용 토큰 id 집합 | None (단계별 FSM 제약).
         seed_gen: 이전 호출에서 이미 생성된 토큰 id (반복 페널티 이어받기용).
         """
         if stop_state is not None:
@@ -256,6 +257,7 @@ class LM:
             raise GenerationCancelled()
         st, cur = self._start(), list(ids)
         gen = list(seed_gen or ())
+        step_gen = []
         allow_mask = None
         if allow is not None:
             allow_mask = torch.full((self.cfg['vocab_size'],), float('-inf'), device=self.tdev)
@@ -278,6 +280,14 @@ class LM:
                 lg[ban_ids] = float('-inf')
             if allow_mask is not None:
                 lg = lg + allow_mask
+            if allow_fn is not None:
+                dyn_allow = allow_fn(step_gen)
+                if dyn_allow is not None:
+                    valid = [i for i in dyn_allow if 0 <= i < lg.numel()]
+                    if valid:
+                        dyn_mask = torch.full((lg.numel(),), float('-inf'), device=lg.device)
+                        dyn_mask[valid] = 0.0
+                        lg = lg + dyn_mask
             if min_p and min_p > 0 and (not top_k or top_k > 1):
                 probs = F.softmax(lg, -1)
                 lg[probs < float(min_p) * probs.max()] = float('-inf')
@@ -292,6 +302,7 @@ class LM:
                     stop_state['token'] = nx
                 break
             gen.append(nx)
+            step_gen.append(nx)
             cur = [nx]
             yield nx
         else:

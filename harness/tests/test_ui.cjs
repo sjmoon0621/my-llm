@@ -74,7 +74,7 @@ const ids = [
   'modelInfo', 'modelStatus', 'modelList', 'convs', 'context', 'nav', 'newChat',
   'navButton', 'modelsButton', 'infoButton', 'modelsDrawer', 'infoDrawer',
   'pickFolder', 'saveFolder', 'rescanModels', 'slash', 'palette', 'chatForm',
-  'ragMin', 'ragK', 'keepTurns', 'temperature', 'minP', 'maxTokens', 'repeatPenalty', 'thinkMode', 'conversationSearch',
+  'ragMin', 'ragK', 'keepTurns', 'temperature', 'minP', 'maxTokens', 'repeatPenalty', 'thinkMode', 'webSearchToggle', 'conversationSearch',
 ];
 const elements = new Map(ids.map(id => ['#' + id, new Element(
   id === 'query' ? 'textarea' : (id === 'modelSelect' || id === 'thinkMode') ? 'select' : id === 'chatForm' ? 'form' : 'div'
@@ -118,7 +118,7 @@ const readyState = {
   models: ['/models/review/best.pt'], commands: [
     ['help','','명령 목록'],['new','','새 대화'],['resume','','대화 열기'],['rename','','이름 변경'],
     ['export','','내보내기'],['context','','입력과 토큰'],['model','','모델 선택'],['clear','','내용 지우기']],
-  tools: {calc: true, clock: true, search: false}, rag_min: 25, rag_k: 1,
+  tools: {calc: true, clock: true, search: false}, rag_min: 25, rag_k: 1, web_search: true,
   keep_turns: 1, block: 1024, temp: .3, min_p: .08, n: 12, rep: 1.2,
   models_dir: '/models', index_dir: '/index', default_ckpt: '/models/review/best.pt',
 };
@@ -509,6 +509,21 @@ async function main() {
   assert(server.requests.some(request => request.url === '/api/import-local'));
   assert.equal(storage.get('harness.sqlite-migrated.v1'), 'done');
   assert.equal(storage.has('harness.convs'), false, 'legacy data is removed only after successful import');
+
+  // Web search toggle + MLX bundle badge regression tests
+  server.state = {...readyState, web_search: true, models: ['/models/20_270102_sft_2B/model_q6.mlx']};
+  run('applyState(' + JSON.stringify(server.state) + ')');
+  const webBtn = elements.get('#webSearchToggle');
+  assert.equal(webBtn.textContent, '켜짐', 'web search defaults to on');
+  assert.equal(webBtn.attributes['aria-pressed'], 'true');
+  assert.equal(run("modelFormat('/models/20_270102_sft_2B/model_q6.mlx')"), 'MLX');
+  assert(elements.get('#modelList').children.some(c => c.innerHTML.includes('model-badge mlx')), 'MLX bundle renders MLX badge');
+  server.requests.length = 0;
+  webBtn.onclick();
+  await tick();
+  assert(server.requests.some(r => r.url === '/api/settings' && r.body.settings.web_search === false));
+  assert.equal(webBtn.textContent, '꺼짐', 'clicking web search toggle turns it off');
+  assert.equal(webBtn.attributes['aria-pressed'], 'false');
 
   console.log('UI runtime regression tests passed');
 }

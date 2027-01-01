@@ -1070,9 +1070,24 @@ class MLXLM(LM):
                 stop_state['exhausted'] = True
         self._kv_caches = caches
 
+    @staticmethod
+    def _step_allow_mask(allow_mask, allow_fn, step_gen, vocab_size):
+        if allow_fn is None:
+            return allow_mask
+        dyn_allow = allow_fn(step_gen)
+        if dyn_allow is None:
+            return allow_mask
+        valid = [i for i in dyn_allow if 0 <= i < vocab_size]
+        if not valid:
+            return allow_mask
+        arr = np.full((vocab_size,), -1e9, dtype=np.float32)
+        arr[valid] = 0.0
+        dyn_mask = mx.array(arr)
+        return dyn_mask if allow_mask is None else (allow_mask + dyn_mask)
+
     def generate(self, ids, n=300, temp=0.7, top_k=50, rep=1.2, stop=None, allow=None,
                  cancel_event=None, stop_state=None, seed_gen=None, min_p=0.0, ban=None,
-                 rep_exempt=None):
+                 rep_exempt=None, allow_fn=None):
         if stop_state is not None:
             stop_state.clear()
             stop_state.update(token=None, exhausted=False)
@@ -1084,28 +1099,33 @@ class MLXLM(LM):
         if cancel_event is not None and cancel_event.is_set():
             raise GenerationCancelled()
 
+        vocab_size = self.cfg['vocab_size']
         ban_ids = sorted(set(self.ban or ()) | set(ban or ()))
         ban_arr = mx.array(ban_ids, dtype=mx.int32) if ban_ids else None
         allow_mask = None
         if allow is not None:
-            arr = np.full((self.cfg['vocab_size'],), -1e9, dtype=np.float32)
+            arr = np.full((vocab_size,), -1e9, dtype=np.float32)
             if allow:
                 arr[list(allow)] = 0.0
             allow_mask = mx.array(arr)
 
-        if self.use_mtp and (temp <= 1e-6 or top_k == 1) and rep == 1.0 and not seed_gen:
+        if (self.use_mtp and allow_fn is None
+                and (temp <= 1e-6 or top_k == 1) and rep == 1.0 and not seed_gen):
             yield from self._generate_mtp_greedy(ids, n, stop, cancel_event, stop_state, ban_arr, allow_mask)
             return
 
         gen = list(seed_gen or ())
+        step_gen = []
         fast_greedy = ((temp <= 1e-6 or top_k == 1) and rep == 1.0
-                       and ban_arr is None and allow_mask is None and not seed_gen)
+                       and ban_arr is None and allow_mask is None
+                       and allow_fn is None and not seed_gen)
         lg, caches, pos, _ = self._prefill(ids)
         if fast_greedy:
             tok_arr = mx.argmax(lg, axis=-1)
         else:
+            cur_allow = self._step_allow_mask(allow_mask, allow_fn, step_gen, vocab_size)
             tok_arr = _sample_mx(lg, gen, temp=temp, top_k=top_k, rep=rep, min_p=min_p,
-                                 ban_arr=ban_arr, allow_mask=allow_mask, rep_exempt=rep_exempt)
+                                 ban_arr=ban_arr, allow_mask=cur_allow, rep_exempt=rep_exempt)
         mx.async_eval(tok_arr)
 
         emitted = 0
@@ -1118,6 +1138,7 @@ class MLXLM(LM):
                     stop_state['token'] = nx
                 break
             gen.append(nx)
+            step_gen.append(nx)
             yield nx
             emitted += 1
             self._kv_ids.append(nx)
@@ -1132,7 +1153,8 @@ class MLXLM(LM):
             else:
                 logits, caches = self.model.forward(mx.array([[nx]], dtype=mx.int32), caches=caches, pos=pos)
                 pos += 1
+                cur_allow = self._step_allow_mask(allow_mask, allow_fn, step_gen, vocab_size)
                 tok_arr = _sample_mx(logits[0, -1, :], gen, temp=temp, top_k=top_k, rep=rep, min_p=min_p,
-                                     ban_arr=ban_arr, allow_mask=allow_mask, rep_exempt=rep_exempt)
+                                     ban_arr=ban_arr, allow_mask=cur_allow, rep_exempt=rep_exempt)
             mx.async_eval(tok_arr)
         self._kv_caches = caches

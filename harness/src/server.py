@@ -20,13 +20,13 @@ from organizer import Organizer
 from store import Store
 
 APP = os.path.join(_paths.BUNDLE, 'app', 'index.html')
-DEFAULTS = dict(rag_min=20.0, rag_k=2, rag_compress=3, search_assist=True, retriever='hybrid',
+DEFAULTS = dict(rag_min=20.0, rag_k=2, rag_compress=3, search_assist=True, web_search=True, retriever='hybrid',
                 system_prompt='', think='auto', keep_turns=0, temp=0.3, min_p=0.08, n=300, rep=1.2,
                 tools={'calc': True, 'clock': True, 'search': True, 'memo': True, 'schedule': True}, default_ckpt=None)
 S = dict(lm=None, sess=None, store=None, cfg=None, status='시작 중', load_error=None, loading=False,
          device='cpu', generation_lock=threading.Lock(), state_lock=threading.RLock(),
          load_lock=threading.Lock(), load_thread=None, tasks={}, tasks_lock=threading.Lock(), stopping=False,
-         search=None, bm25_search=None, hybrid_search=None, search_dir=None,
+         search=None, bm25_search=None, hybrid_search=None, web_search_client=None, search_dir=None,
          retriever_active=None, hybrid_available=False,
          router=None, router_ready=False, organizer=None, organizer_path=None)
 
@@ -51,6 +51,9 @@ def _apply_settings(sess):
     sess.rag_k = int(settings.get('rag_k', DEFAULTS['rag_k']))
     sess.rag_compress = int(settings.get('rag_compress', DEFAULTS['rag_compress']))
     sess.search_assist = bool(settings.get('search_assist', DEFAULTS['search_assist']))
+    sess.web_search = bool(settings.get('web_search', DEFAULTS['web_search']))
+    if sess.search is not None and hasattr(sess.search, 'web_enabled'):
+        sess.search.web_enabled = sess.web_search
     sess.system_prompt = str(settings.get('system_prompt', DEFAULTS['system_prompt']) or '')
     wanted_think = str(settings.get('think', DEFAULTS['think']) or 'auto')
     if wanted_think not in ('auto', 'on', 'off'):
@@ -75,6 +78,7 @@ def _apply_settings(sess):
 def _persist_session(sess):
     S['store'].set_settings(dict(rag_min=sess.rag_min, rag_k=sess.rag_k,
                                   rag_compress=sess.rag_compress, search_assist=sess.search_assist,
+                                  web_search=bool(getattr(sess, 'web_search', True)),
                                   system_prompt=sess.system_prompt, think=getattr(sess, 'think', 'off'),
                                   keep_turns=sess.keep_turns, temp=sess.gen['temp'],
                                   min_p=sess.gen['min_p'],
@@ -106,6 +110,7 @@ def state():
                         rag_k=settings.get('rag_k', DEFAULTS['rag_k']),
                         rag_compress=settings.get('rag_compress', DEFAULTS['rag_compress']),
                         search_assist=settings.get('search_assist', DEFAULTS['search_assist']),
+                        web_search=settings.get('web_search', DEFAULTS['web_search']),
                         system_prompt=settings.get('system_prompt', DEFAULTS['system_prompt']),
                         supports_system=False,
                         think=settings.get('think', DEFAULTS['think']),
@@ -117,8 +122,11 @@ def state():
 
 
 def _get_search(index_dir, retriever_mode=None):
-    mode = retriever_mode or _settings().get('retriever', DEFAULTS['retriever'])
+    settings = _settings()
+    mode = retriever_mode or settings.get('retriever', DEFAULTS['retriever'])
+    web_on = bool(settings.get('web_search', DEFAULTS['web_search']))
     bm25 = S.get('bm25_search')
+    local_err = None
     if bm25 is None or S.get('search_dir') != index_dir:
         old_bm25 = bm25
         old_hy = S.get('hybrid_search')
@@ -129,33 +137,53 @@ def _get_search(index_dir, retriever_mode=None):
         try:
             bm25 = Search(index_dir)
         except FileNotFoundError as e:
-            S['search'], S['bm25_search'], S['search_dir'] = None, None, None
-            S['retriever_active'], S['hybrid_available'] = None, False
-            return None, str(e)
-        if old_bm25 is not None and old_bm25 is not bm25 and hasattr(old_bm25, 'close'):
-            old_bm25.close()
-        S['bm25_search'], S['search_dir'] = bm25, index_dir
-        try:
-            import retrieve
-            S['hybrid_available'] = retrieve.hybrid_available(bm25)
-        except Exception:
+            bm25, local_err = None, str(e)
+            S['bm25_search'], S['search_dir'] = None, None
             S['hybrid_available'] = False
-    if mode == 'hybrid' and S.get('hybrid_available'):
-        hy = S.get('hybrid_search')
-        active = S.get('hybrid_label') or 'hybrid'
-        if hy is None:
+        else:
+            if old_bm25 is not None and old_bm25 is not bm25 and hasattr(old_bm25, 'close'):
+                old_bm25.close()
+            S['bm25_search'], S['search_dir'] = bm25, index_dir
             try:
                 import retrieve
-                hy, active = retrieve.build_retriever(bm25, use_rerank=True)
-                S['hybrid_search'], S['hybrid_label'] = hy, active
+                S['hybrid_available'] = retrieve.hybrid_available(bm25)
             except Exception:
                 S['hybrid_available'] = False
-                hy = None
-        if hy is not None:
-            S['search'], S['retriever_active'] = hy, active
-            return hy, None
-    S['search'], S['retriever_active'] = bm25, 'bm25'
-    return bm25, None
+    local, active = None, None
+    if bm25 is not None:
+        if mode == 'hybrid' and S.get('hybrid_available'):
+            hy = S.get('hybrid_search')
+            hy_label = S.get('hybrid_label') or 'hybrid'
+            if hy is None:
+                try:
+                    import retrieve
+                    hy, hy_label = retrieve.build_retriever(bm25, use_rerank=True)
+                    S['hybrid_search'], S['hybrid_label'] = hy, hy_label
+                except Exception:
+                    S['hybrid_available'] = False
+                    hy = None
+            if hy is not None:
+                local, active = hy, hy_label
+        if local is None:
+            local, active = bm25, 'bm25'
+    if local is None and not web_on:
+        S['search'], S['retriever_active'] = None, None
+        return None, local_err
+    try:
+        import retrieve
+        import web_search as web_mod
+        web_client = S.get('web_search_client')
+        if web_client is None:
+            web_client = web_mod.WebSearch()
+            S['web_search_client'] = web_client
+        wrapped = retrieve.HybridWebSearch(local, web=web_client, web_enabled=web_on,
+                                           rag_min_default=float(settings.get('rag_min', DEFAULTS['rag_min'])))
+        S['search'] = wrapped
+        S['retriever_active'] = active if local is not None else 'web'
+        return wrapped, None
+    except Exception:
+        S['search'], S['retriever_active'] = local, active
+        return local, local_err if local is None else None
 
 
 def _get_router():
@@ -230,7 +258,7 @@ def load_async(ckpt=None, set_default=False):
         ckpt = commands.resolve_model(str(ckpt), models_dir)
     else:
         default_ckpt = settings.get('default_ckpt')
-        if default_ckpt and os.path.isfile(os.path.abspath(os.path.expanduser(str(default_ckpt)))):
+        if default_ckpt and commands.is_model_path(os.path.abspath(os.path.expanduser(str(default_ckpt)))):
             ckpt = os.path.abspath(os.path.expanduser(str(default_ckpt)))
         else:
             ckpt = (commands.models(models_dir) or [None])[-1]
@@ -239,7 +267,7 @@ def load_async(ckpt=None, set_default=False):
             S['status'], S['load_error'], S['loading'] = '모델을 선택해 주세요', None, False
         return None
     ckpt = os.path.abspath(os.path.expanduser(str(ckpt)))
-    if not os.path.isfile(ckpt):
+    if not commands.is_model_path(ckpt):
         raise ValueError('모델 파일이 없다: ' + ckpt)
     with S['state_lock']:
         if S['loading']:
@@ -369,7 +397,7 @@ class H(BaseHTTPRequestHandler):
 
     def _settings(self, values):
         if not isinstance(values, dict): raise ValueError('settings 객체가 필요하다')
-        allowed = {'rag_min', 'rag_k', 'rag_compress', 'search_assist', 'retriever', 'system_prompt',
+        allowed = {'rag_min', 'rag_k', 'rag_compress', 'search_assist', 'web_search', 'retriever', 'system_prompt',
                    'think', 'keep_turns', 'temp', 'min_p', 'n', 'rep', 'tools'}
         out = {}
         if set(values) - allowed: raise ValueError('알 수 없는 설정이 있다')
@@ -380,6 +408,9 @@ class H(BaseHTTPRequestHandler):
         if 'search_assist' in values:
             if not isinstance(values['search_assist'], bool): raise ValueError('search_assist는 bool이어야 한다')
             out['search_assist'] = values['search_assist']
+        if 'web_search' in values:
+            if not isinstance(values['web_search'], bool): raise ValueError('web_search는 bool이어야 한다')
+            out['web_search'] = values['web_search']
         if 'retriever' in values:
             if values['retriever'] not in ('hybrid', 'bm25'): raise ValueError('검색 방식은 hybrid 또는 bm25여야 한다')
             out['retriever'] = values['retriever']
@@ -403,10 +434,10 @@ class H(BaseHTTPRequestHandler):
                 current[key] = value
             out['tools'] = current
         S['store'].set_settings(out)
-        if 'retriever' in out:
+        if 'retriever' in out or (out.get('web_search') and S['sess'] is not None and S['sess'].search is None):
             index_dir = _settings().get('index_dir') or S['cfg']['index_dir']
             with S['generation_lock']:
-                search, _ = _get_search(index_dir, out['retriever'])
+                search, _ = _get_search(index_dir, out.get('retriever'))
                 with S['state_lock']:
                     if S['sess'] is not None:
                         S['sess'].search = search
@@ -633,19 +664,20 @@ def stop(srv, shutdown=True):
         S['store'].close(); S['store'] = None
     with S['state_lock']:
         old_lm = S['lm']
-        old_hy, old_bm25 = S.get('hybrid_search'), S.get('bm25_search')
+        old_hy, old_bm25, old_web = S.get('hybrid_search'), S.get('bm25_search'), S.get('web_search_client')
         S['lm'], S['sess'], S['loading'], S['load_thread'] = None, None, False, None
-        S['search'], S['bm25_search'], S['hybrid_search'], S['search_dir'] = None, None, None, None
+        S['search'], S['bm25_search'], S['hybrid_search'], S['web_search_client'], S['search_dir'] = None, None, None, None, None
         S['retriever_active'], S['hybrid_available'] = None, False
         S['router'], S['router_ready'] = None, False
         S['organizer'], S['organizer_path'] = None, None
     _close_lm(old_lm)
+    if old_web is not None and hasattr(old_web, 'close'): old_web.close()
     if old_hy is not None and hasattr(old_hy, 'close'): old_hy.close()
     if old_bm25 is not None and hasattr(old_bm25, 'close'): old_bm25.close()
 
 
 def main():
-    parser = argparse.ArgumentParser(); parser.add_argument('--ckpt'); parser.add_argument('--device', default='cpu', choices=['cpu','mps'])
+    parser = argparse.ArgumentParser(); parser.add_argument('--ckpt'); parser.add_argument('--device', default='cpu', choices=['cpu','mps','mlx'])
     parser.add_argument('--port', type=int, default=8765); parser.add_argument('--host', default='127.0.0.1'); parser.add_argument('--db')
     args = parser.parse_args(); start(args.host, args.port, args.ckpt, args.device, db_path=args.db)
 

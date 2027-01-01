@@ -325,10 +325,17 @@ class Store:
                 'ORDER BY request_id,position', (cid,)).fetchall()
         by_request = {}
         for item in tools:
-            by_request.setdefault(item['request_id'], dict(
+            by_request.setdefault(item['request_id'], []).append(dict(
                 name=item['name'], arg=item['arg'] or '', result=json.loads(item['result_json'])))
-        return [dict(user=item['user_text'], assistant=item['assistant_text'],
-                     tool=by_request.get(item['request_id'])) for item in rows]
+        out = []
+        for item in rows:
+            tlist = by_request.get(item['request_id'], [])
+            rec = dict(user=item['user_text'], assistant=item['assistant_text'],
+                       tool=(tlist[0] if tlist else None))
+            if len(tlist) > 1:
+                rec['tools'] = tlist
+            out.append(rec)
+        return out
 
     def conversation(self, conversation_id):
         cid = str(conversation_id)

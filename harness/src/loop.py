@@ -4,6 +4,7 @@
 forced/auto 체크포인트는 TOOL_FORMAT.md와 같은 특수 토큰 시퀀스를 쓰며, 저장된 이력도
 문자열 기록에서 현재 모델 토크나이저로 다시 인코딩한다.
 """
+import datetime
 import json
 import re
 import time
@@ -16,6 +17,7 @@ from tools import calc, clock, compress_passage, looks_like_schedule_request, re
 TOOLS = ('calc', 'clock', 'search', 'memo', 'schedule')
 CALL_TOKEN_LIMIT = 64
 _DIGIT_MATH_RE = re.compile(r'^[0-9.,+\-*/=()% ]+$')
+_WD = '월화수목금토일'
 
 
 class ContextBudgetError(ValueError):
@@ -33,6 +35,8 @@ class Session:
         self.router = router
         self.organizer = organizer
         self.search_assist = True      # auto: 모델이 도구를 안 부르면 하네스가 검색할지 정한다
+        self.web_search = True         # 기본 on: 최신성 질의 직행 · 로컬 미달 시 웹 폴백
+        self.max_tool_hops = 2         # DeepSeek-V3.2식 단일 턴 최대 도구 호출 횟수
         self.tools = {'calc': True, 'clock': True, 'search': search is not None,
                       'memo': organizer is not None, 'schedule': organizer is not None}
         self.rag_min = 25.0
@@ -56,7 +60,24 @@ class Session:
         return self._histories.setdefault(self._conversation_id(conversation_id), [])
 
     @staticmethod
-    def _clean_records(records):
+    def _record_tools(record):
+        tools = record.get('tools')
+        if isinstance(tools, list) and tools:
+            return tools
+        tool = record.get('tool')
+        return [tool] if isinstance(tool, dict) else []
+
+    @staticmethod
+    def _clean_tool_entry(tool):
+        if not isinstance(tool, dict) or tool.get('name') not in TOOLS:
+            raise ValueError('복원 도구 이력 형식이 잘못됐다')
+        arg = tool.get('arg')
+        if arg is not None and not isinstance(arg, str):
+            raise ValueError('복원 도구 인자 형식이 잘못됐다')
+        return dict(name=tool['name'], arg=arg or '', result=tool.get('result'))
+
+    @classmethod
+    def _clean_records(cls, records):
         clean = []
         for item in records:
             if not isinstance(item, dict):
@@ -64,15 +85,15 @@ class Session:
             user, assistant = item.get('user'), item.get('assistant')
             if not isinstance(user, str) or not isinstance(assistant, str):
                 raise ValueError('복원 이력 형식이 잘못됐다')
-            tool = item.get('tool')
-            if tool is not None:
-                if not isinstance(tool, dict) or tool.get('name') not in TOOLS:
-                    raise ValueError('복원 도구 이력 형식이 잘못됐다')
-                arg = tool.get('arg')
-                if arg is not None and not isinstance(arg, str):
-                    raise ValueError('복원 도구 인자 형식이 잘못됐다')
-                tool = dict(name=tool['name'], arg=arg or '', result=tool.get('result'))
-            clean.append(dict(user=user, assistant=assistant, tool=tool))
+            raw_tools = item.get('tools')
+            if isinstance(raw_tools, list) and raw_tools:
+                clean_tools = [cls._clean_tool_entry(t) for t in raw_tools]
+                tool = clean_tools[0]
+            else:
+                raw_tool = item.get('tool')
+                tool = cls._clean_tool_entry(raw_tool) if raw_tool is not None else None
+                clean_tools = [tool] if tool is not None else []
+            clean.append(dict(user=user, assistant=assistant, tool=tool, tools=clean_tools))
         return clean
 
     @staticmethod
@@ -86,7 +107,7 @@ class Session:
                     not isinstance(a, (list, tuple)) or len(a) != 2 or a[0] != 'assistant' or
                     not isinstance(u[1], str) or not isinstance(a[1], str)):
                 raise ValueError('복원 이력 형식이 잘못됐다')
-            records.append(dict(user=u[1], assistant=a[1], tool=None))
+            records.append(dict(user=u[1], assistant=a[1], tool=None, tools=[]))
         return records
 
     def set_history(self, conversation_id, turns):
@@ -126,15 +147,25 @@ class Session:
     def execution_settings(self):
         return dict(gen=dict(self.gen), tools=dict(self.tools), rag_min=self.rag_min,
                     rag_k=self.rag_k, rag_compress=self.rag_compress,
-                    search_assist=self.search_assist, system_prompt=self.system_prompt,
+                    search_assist=self.search_assist, web_search=self.web_search,
+                    max_tool_hops=self.max_tool_hops, system_prompt=self.system_prompt,
                     keep_turns=self.keep_turns, think=self.think)
 
     def _active_system(self, execution):
-        raw = str(execution.get('system_prompt', self.system_prompt) or '').strip()
-        if not raw:
-            return ''
         sp = getattr(self.lm, 'special', None) or {}
-        return raw if isinstance(sp.get('system'), int) else ''
+        if not isinstance(sp.get('system'), int):
+            return ''
+        raw = str(execution.get('system_prompt', self.system_prompt) or '').strip()
+        tools = execution.get('tools') or self.tools
+        if (execution.get('web_search', self.web_search)
+                and tools.get('search')
+                and self.search is not None
+                and getattr(self.search, 'has_web', False)
+                and '오늘 날짜:' not in raw):
+            now = datetime.datetime.now()
+            today_line = '오늘 날짜: {} ({})'.format(now.strftime('%Y-%m-%d'), _WD[now.weekday()])
+            return (raw + '\n' + today_line) if raw else today_line
+        return raw
 
     def _system_ids(self, system_text):
         if not system_text:
@@ -213,10 +244,12 @@ class Session:
         think_pref = execution.get('think', self.think)
         return getattr(self.lm, 'think_mode', 'off') == 'adaptive' or think_pref in ('auto', 'on')
 
-    def _generate_with_think(self, ids, answer_n, gen, stop, cancel_event, execution, prefix_out=()):
+    def _generate_with_think(self, ids, answer_n, gen, stop, cancel_event, execution,
+                             prefix_out=(), stop_out=None):
         """<|think|>...<|end|> 사고 토큰과 최종 답변 토큰을 분리 yield한다.
 
         반환값은 (ans_ids, think_text, total_gen_len)이며, 대화 이력에는 최종 답변만 남는다.
+        stop_out이 주어지면 정지 토큰과 그 직전까지의 정확한 prompt_ids를 채운다(2-hop KV 보존용).
         """
         sample_kw = self._sample_kwargs(gen)
         if not self._think_active(execution):
@@ -227,11 +260,15 @@ class Session:
                 yield ('token', token)
             if answer_n:
                 extra = dict(seed_gen=list(out)) if out else {}
+                ans_state = {}
                 for token in self.lm.generate(ids + out, n=answer_n, stop=stop,
-                                              cancel_event=cancel_event, **sample_kw, **extra):
+                                              stop_state=ans_state, cancel_event=cancel_event,
+                                              **sample_kw, **extra):
                     self._check_cancel(cancel_event)
                     out.append(token)
                     yield ('token', token)
+                if stop_out is not None and ans_state.get('token') in stop:
+                    stop_out.update(token=ans_state['token'], prompt_ids=list(ids) + list(out))
             return out, '', len(out)
 
         sp = self.lm.special
@@ -247,12 +284,18 @@ class Session:
             rem = min(max(0, max_toks), max(0, self.lm.block - len(prompt_ids)))
             if rem <= 0:
                 return
+            base_p = list(prompt_ids)
+            start_len = len(ans_ids)
+            ans_state = {}
             extra = dict(seed_gen=list(seed)) if seed else {}
-            for token in self.lm.generate(prompt_ids, n=rem, stop=stop,
-                                          cancel_event=cancel_event, **sample_kw, **extra):
+            for token in self.lm.generate(base_p, n=rem, stop=stop,
+                                          stop_state=ans_state, cancel_event=cancel_event,
+                                          **sample_kw, **extra):
                 self._check_cancel(cancel_event)
                 ans_ids.append(token)
                 yield ('token', token)
+            if stop_out is not None and ans_state.get('token') in stop:
+                stop_out.update(token=ans_state['token'], prompt_ids=base_p + ans_ids[start_len:])
 
         def _read_think_after_open(open_ids, already_ids=()):
             """<|think|> 이후 사고 토큰을 <|end|>까지 읽은 뒤 답변을 생성한다."""
@@ -270,6 +313,8 @@ class Session:
                 ans_prompt = open_ids + list(already_ids) + th_ids + [eid]
                 ans_rem = total_n - len(already_ids) - len(th_ids)
                 yield from _gen_ans(ans_prompt, ans_rem)
+            elif stop_out is not None and th_state.get('token') in stop:
+                stop_out.update(token=th_state['token'], prompt_ids=cur_prompt + list(th_ids))
 
         if think_pref == 'off':
             if prefix_out and prefix_out[0] != tid:
@@ -293,6 +338,8 @@ class Session:
                                              stop_state=first_state, cancel_event=cancel_event,
                                              **sample_kw))
             if not first_th:
+                if stop_out is not None and first_state.get('token') in stop:
+                    stop_out.update(token=first_state['token'], prompt_ids=list(open_ids))
                 return ans_ids, '', 0
             self._check_cancel(cancel_event)
             th_ids.append(first_th[0])
@@ -315,6 +362,8 @@ class Session:
             peek = list(self.lm.generate(ids, n=1, stop=stop, stop_state=peek_state,
                                          cancel_event=cancel_event, **sample_kw))
             if not peek:
+                if stop_out is not None and peek_state.get('token') in stop:
+                    stop_out.update(token=peek_state['token'], prompt_ids=list(ids))
                 return ans_ids, '', 0
             if peek[0] != tid:
                 self._check_cancel(cancel_event)
@@ -333,6 +382,8 @@ class Session:
             yield from _gen_ans(open_ids + [eid], total_n)
             return ans_ids, '', len(ans_ids)
         if not inner:
+            if stop_out is not None and inner_state.get('token') in stop:
+                stop_out.update(token=inner_state['token'], prompt_ids=list(open_ids))
             return ans_ids, '', 0
         self._check_cancel(cancel_event)
         th_ids.append(inner[0])
@@ -360,6 +411,75 @@ class Session:
             return hits
         return [(title, compress_passage(q, text, keep), score) for title, text, score in hits]
 
+    def _run_search(self, q, execution):
+        if getattr(self.search, 'has_web', False):
+            return self.search(
+                q, execution['rag_k'],
+                rag_min=execution['rag_min'],
+                web_enabled=execution.get('web_search', self.web_search),
+            )
+        return self.search(q, execution['rag_k'])
+
+    def _tool_call_allow_fn(self, execution):
+        sp = getattr(self.lm, 'special', None) or {}
+        tok = getattr(self.lm, 'tok', None)
+        end_id = sp.get('end')
+        if tok is None or not isinstance(end_id, int):
+            return None
+        enabled = [
+            name for name in TOOLS
+            if execution['tools'].get(name)
+            and (name != 'search' or self.search is not None)
+            and (name not in ('memo', 'schedule') or self.organizer is not None)
+        ]
+        if not enabled:
+            return None
+        paths, seen = [], set()
+        for name in enabled:
+            if name == 'clock':
+                seq = tuple(tok.encode('clock') + [end_id])
+                if (seq, True) not in seen:
+                    seen.add((seq, True)); paths.append((seq, True))
+            else:
+                for seq in (tuple(tok.encode(name + ' ')), tuple(tok.encode(name) + tok.encode(' '))):
+                    if seq and (seq, False) not in seen:
+                        seen.add((seq, False)); paths.append((seq, False))
+        if not paths:
+            return None
+
+        def allow_fn(step_gen):
+            sg = tuple(step_gen)
+            for path, is_term in paths:
+                if not is_term and path == sg:
+                    return None
+            allowed = {path[len(sg)] for path, _ in paths if len(path) > len(sg) and path[:len(sg)] == sg}
+            return allowed or None
+
+        return allow_fn
+
+    def _prune_oldest_search(self, records):
+        """가장 오래된 미압축 search 결과 본문을 1줄 요약 스텁으로 축약한다(원본 비변경)."""
+        for i, rec in enumerate(records):
+            tlist = self._record_tools(rec)
+            if not tlist:
+                continue
+            for j, t in enumerate(tlist):
+                if t.get('name') != 'search' or t.get('_pruned'):
+                    continue
+                if len(self._result_text('search', t.get('result'))) <= 80:
+                    continue
+                rows = self._search_rows(t.get('result'))
+                titles = ', '.join(title for title, _, _ in rows[:3] if title) or '생략'
+                stub = [('이전 검색 요약', titles, 0.0)]
+                new_t = dict(t, result=stub, _pruned=True)
+                new_tlist = list(tlist)
+                new_tlist[j] = new_t
+                new_rec = dict(rec, tools=new_tlist, tool=new_tlist[0])
+                new_records = list(records)
+                new_records[i] = new_rec
+                return new_records, True
+        return records, False
+
     def _assist_search(self, msg, execution, cancel_event, records=None):
         """모델이 도구를 안 불렀을 때 (검색어, 검색 결과) 또는 None. 질문 단서 + 검색 관련성 문턱."""
         if not execution.get('search_assist', self.search_assist) or self.search is None or not execution['tools'].get('search'):
@@ -368,7 +488,12 @@ class Session:
             return None
         self._check_cancel(cancel_event)
         q = resolve_followup_query(msg, records)
-        hits = self.search(q, execution['rag_k'])
+        try:
+            hits = self._run_search(q, execution)
+        except GenerationCancelled:
+            raise
+        except Exception:
+            return None
         return (q, self._compress_hits(q, hits, execution)) if self._hits_relevant(hits, execution['rag_min']) else None
 
     @staticmethod
@@ -376,11 +501,17 @@ class Session:
         return [(role, text) for r in records
                 for role, text in (('user', r['user']), ('assistant', r['assistant']))] + [('user', msg)]
 
-    def _commit(self, conversation_id, msg, text, tool):
+    def _commit(self, conversation_id, msg, text, tool, tools=None):
         key = self._conversation_id(conversation_id)
         records = self._records_for(key)
         self.history_for(key).extend([('user', msg), ('assistant', text)])
-        records.append(dict(user=msg, assistant=text, tool=tool))
+        if tools is not None:
+            clean_tools = list(tools)
+            first_tool = clean_tools[0] if clean_tools else tool
+        else:
+            clean_tools = [tool] if tool else []
+            first_tool = tool
+        records.append(dict(user=msg, assistant=text, tool=first_tool, tools=clean_tools))
 
     def _remember(self, conversation_id, **values):
         self._last[self._conversation_id(conversation_id)] = values
@@ -445,27 +576,83 @@ class Session:
         turn = self._auto_turn(records, msg, execution, gen, cancel_event, sys_text) if self.mode == 'auto' \
             else self._forced_turn(records, msg, execution, gen, cancel_event, sys_text)
         records, ids, tool, arg, result, decision, prefix_out, answer_n = turn
-        yield ('tool', tool, arg, result)
+        sp = self.lm.special
+        executed_tools = [(tool, arg, result)] if tool is not None else []
+        defer_empty_tool = (
+            self.mode == 'auto' and tool is None and self._think_active(execution)
+            and bool(prefix_out) and prefix_out[0] == sp['think']
+        )
+        emitted_tool_event = False
+        if not defer_empty_tool:
+            yield ('tool', tool, arg, result)
+            emitted_tool_event = True
         yield ('prompt', len(ids))
-        stop = {self.lm.special['eot'], self.lm.special['user']}
-        if tool is not None:
-            stop.add(self.lm.special['tool'])
-        out, think_text, total_gen = yield from self._generate_with_think(
-            ids, answer_n, gen, stop, cancel_event, execution, prefix_out=prefix_out)
+
+        max_hops = max(1, int(execution.get('max_tool_hops', self.max_tool_hops)))
+        cur_ids, cur_prefix, cur_answer_n = ids, list(prefix_out), answer_n
+        think_parts, total_gen, out = [], 0, []
+        hop = len(executed_tools)
+        while True:
+            stop = {sp['eot'], sp['user']}
+            if self.mode == 'auto' or executed_tools:
+                stop.add(sp['tool'])
+            seg_stop = {}
+            seg_ans, seg_think, seg_gen = yield from self._generate_with_think(
+                cur_ids, cur_answer_n, gen, stop, cancel_event, execution,
+                prefix_out=cur_prefix, stop_out=seg_stop)
+            if seg_think:
+                think_parts.append(seg_think)
+            total_gen += seg_gen
+            if (self.mode == 'auto' and hop < max_hops
+                    and seg_stop.get('token') == sp['tool']
+                    and not self.lm.decode(seg_ans).strip()):
+                hop_base = seg_stop.get('prompt_ids') or cur_ids
+                next_name, next_arg, next_result, call_ids = self._execute_auto_call(
+                    hop_base, records, msg, execution, gen, cancel_event, allow_schedule_guard=False)
+                next_ids = (hop_base + call_ids + [sp['result']]
+                            + self.lm.tok.encode(self._result_text(next_name, next_result)) + [sp['end']])
+                if len(next_ids) > self.lm.block - 2:
+                    if next_name == 'search':
+                        reserve = min(gen['n'], 64)
+                        next_result, next_ids = self._fit_protocol_search(
+                            hop_base, call_ids, next_result, self.lm.block - reserve)
+                    if len(next_ids) > self.lm.block - 2:
+                        out = seg_ans
+                        break
+                yield ('tool', next_name, next_arg, next_result)
+                emitted_tool_event = True
+                executed_tools.append((next_name, next_arg, next_result))
+                hop += 1
+                cur_ids = next_ids
+                cur_prefix = []
+                cur_answer_n = min(gen['n'], max(1, self.lm.block - len(cur_ids)))
+                continue
+            out = seg_ans
+            break
+
+        if not emitted_tool_event and not executed_tools:
+            yield ('tool', None, None, None)
         self._check_cancel(cancel_event)
+        think_text = '\n\n'.join(p for p in think_parts if p)
         text = self.lm.decode(out)
         if think_text:
             text = text.lstrip('\n')
         text = text.strip()
         sec = time.time() - t0
-        self._remember(conversation_id, tool=tool, arg=arg, prompt_tokens=len(ids), gen_tokens=total_gen,
+        record_tools = [dict(name=n, arg=a or '', result=r) for n, a, r in executed_tools]
+        last_tool = executed_tools[-1][0] if executed_tools else None
+        last_arg = executed_tools[-1][1] if executed_tools else None
+        self._remember(conversation_id, tool=last_tool, arg=last_arg, tools=record_tools,
+                       prompt_tokens=len(ids), gen_tokens=total_gen,
                        turns_used=len(records), user_turn=msg, prompt_turns=self._prompt_turns(records, msg),
-                       prompt_display=self._protocol_display(records, msg, tool, arg, result, sys_text),
+                       prompt_display=self._protocol_display(records, msg, last_tool, last_arg,
+                                                             executed_tools[-1][2] if executed_tools else None,
+                                                             sys_text, current_tools=executed_tools),
                        system_prompt=sys_text, block=self.lm.block, ckpt=getattr(self.lm, 'ckpt', ''),
                        mode=self.mode, think=think_text, decision=decision, sec=sec)
         yield ('done', text, total_gen, sec)
-        record_tool = dict(name=tool, arg=arg or '', result=result) if tool else None
-        self._commit(conversation_id, msg, text, record_tool)
+        record_tool = record_tools[0] if record_tools else None
+        self._commit(conversation_id, msg, text, record_tool, tools=record_tools)
 
     def _forced_turn(self, records, msg, execution, gen, cancel_event, system_text=''):
         tool, arg, result, decision = self._select_tool(msg, execution, cancel_event, records=records)
@@ -508,6 +695,9 @@ class Session:
                 self._result_text(tool, result)) + [self.lm.special['end']]
             if len(ids) <= budget:
                 break
+            records, pruned = self._prune_oldest_search(records)
+            if pruned:
+                continue
             if records:
                 records = records[1:]
                 continue
@@ -518,8 +708,89 @@ class Session:
             self._budget_error(len(ids), budget, gen['n'])
         return records, ids, tool, arg, result, decision, [], gen['n']
 
+    def _execute_auto_call(self, call_prefix_ids, records, msg, execution, gen, cancel_event,
+                           allow_schedule_guard=False):
+        """<|tool|> 직후를 FSM 제약으로 생성·검증·실행하고 (name, arg, result, call_ids)를 돌려준다.
+
+        사전 프로토콜 오류(미종료·64토큰 초과·비활성 도구·빈 인자)는 ToolProtocolError를 유지하고,
+        런타임 도구 실행 예외(네트워크 오류·타임아웃 등)는 오류 문자열로 자가복구한다.
+        """
+        sp = self.lm.special
+        call_head = call_prefix_ids + [sp['tool']]
+        room = self.lm.block - len(call_head)
+        if room <= 0:
+            self._budget_error(len(call_head), self.lm.block - gen['n'], gen['n'])
+        call_state = {}
+        gen_kw = dict(self._greedy_args())
+        allow_fn = self._tool_call_allow_fn(execution)
+        if allow_fn is not None:
+            gen_kw['allow_fn'] = allow_fn
+        rest = list(self.lm.generate(call_head, n=min(CALL_TOKEN_LIMIT - 1, room),
+                                     stop={sp['end'], sp['eot'], sp['user']},
+                                     stop_state=call_state, cancel_event=cancel_event,
+                                     **gen_kw))
+        if call_state.get('token') != sp['end'] or 1 + len(rest) >= CALL_TOKEN_LIMIT:
+            raise ToolProtocolError('도구 호출이 64토큰 안에 <|end|>로 끝나지 않았다')
+        decoded = self.lm.decode(rest).strip()
+        name, sep, arg = decoded.partition(' ')
+        arg = arg.strip() if sep else ''
+        if name not in TOOLS:
+            raise ToolProtocolError('허용되지 않은 도구 호출: ' + (name or '(빈 이름)'))
+        if (not execution['tools'].get(name)
+                or (name == 'search' and self.search is None)
+                or (name in ('memo', 'schedule') and self.organizer is None)):
+            raise ToolProtocolError('비활성화된 도구 호출: ' + name)
+        call = [sp['tool']] + rest + [sp['end']]
+        if name == 'calc':
+            if not arg:
+                raise ToolProtocolError('calc 도구 인자가 비었다')
+            self._check_cancel(cancel_event)
+            try:
+                result = calc(arg)
+            except GenerationCancelled:
+                raise
+            except Exception as e:
+                result = '오류: ' + str(e)
+        elif name == 'clock':
+            if arg:
+                raise ToolProtocolError('clock 도구에는 인자가 없어야 한다')
+            self._check_cancel(cancel_event)
+            try:
+                result = clock()
+            except GenerationCancelled:
+                raise
+            except Exception as e:
+                result = '오류: ' + str(e)
+        elif name in ('memo', 'schedule'):
+            if allow_schedule_guard and name == 'schedule' and not looks_like_schedule_request(msg):
+                return '__blocked_schedule__', arg, None, call
+            self._check_cancel(cancel_event)
+            try:
+                result = self.organizer(name, arg)
+            except ValueError as e:
+                raise ToolProtocolError(str(e)) from e
+            except GenerationCancelled:
+                raise
+            except Exception as e:
+                result = '오류: ' + str(e)
+        else:
+            if not arg:
+                raise ToolProtocolError('search 도구 인자가 비었다')
+            self._check_cancel(cancel_event)
+            q_arg = resolve_followup_query(arg, records)
+            try:
+                raw_hits = self._run_search(q_arg, execution)
+                result = self._compress_hits(q_arg, raw_hits, execution)
+            except GenerationCancelled:
+                raise
+            except Exception as e:
+                result = [('검색 오류', '오류: ' + str(e), 0.0)]
+            if q_arg != arg:
+                arg = q_arg
+                call = self._encode_call('search', arg)
+        return name, arg, result, call
+
     def _auto_turn(self, records, msg, execution, gen, cancel_event, system_text=''):
-        budget = self.lm.block - gen['n']
         records, base = self._fit_plain_protocol(records, msg, gen['n'], system_text)
         stop_state = {}
         first = list(self.lm.generate(base, n=1,
@@ -535,71 +806,25 @@ class Session:
                                               {'backend': 'search-assist', 'label': 'search'}, system_text)
             remaining = (gen['n'] - len(first)) if (first and stop_state.get('exhausted') and gen['n'] > len(first)) else 0
             return records, base, None, None, None, None, first, remaining
-        call_head = base + [self.lm.special['tool']]
-        room = self.lm.block - len(call_head)
-        if room <= 0:
-            self._budget_error(len(call_head), budget, gen['n'])
-        call_state = {}
-        rest = list(self.lm.generate(call_head, n=min(CALL_TOKEN_LIMIT - 1, room),
-                                     stop={self.lm.special['end'], self.lm.special['eot'],
-                                           self.lm.special['user']},
-                                     stop_state=call_state, cancel_event=cancel_event,
-                                     **self._greedy_args()))
-        if call_state.get('token') != self.lm.special['end'] or 1 + len(rest) >= CALL_TOKEN_LIMIT:
-            raise ToolProtocolError('도구 호출이 64토큰 안에 <|end|>로 끝나지 않았다')
-        decoded = self.lm.decode(rest).strip()
-        name, sep, arg = decoded.partition(' ')
-        arg = arg.strip() if sep else ''
-        if name not in TOOLS:
-            raise ToolProtocolError('허용되지 않은 도구 호출: ' + (name or '(빈 이름)'))
-        if (not execution['tools'].get(name)
-                or (name == 'search' and self.search is None)
-                or (name in ('memo', 'schedule') and self.organizer is None)):
-            raise ToolProtocolError('비활성화된 도구 호출: ' + name)
-        if name == 'calc':
-            if not arg:
-                raise ToolProtocolError('calc 도구 인자가 비었다')
-            self._check_cancel(cancel_event)
-            result = calc(arg)
-        elif name == 'clock':
-            if arg:
-                raise ToolProtocolError('clock 도구에는 인자가 없어야 한다')
-            self._check_cancel(cancel_event)
-            result = clock()
-        elif name in ('memo', 'schedule'):
-            if name == 'schedule' and not looks_like_schedule_request(msg):
-                assisted = self._assist_search(msg, execution, cancel_event, records=records)
-                if assisted:
-                    q_arg, hits = assisted
-                    return self._answer_with_tool(records, msg, 'search', q_arg, hits,
-                                                  self._encode_call('search', q_arg), gen,
-                                                  {'backend': 'search-assist', 'label': 'search', 'blocked_tool': 'schedule'},
-                                                  system_text)
-                fb_state = {}
-                fb_first = list(self.lm.generate(base, n=1,
-                                                 stop={self.lm.special['end'], self.lm.special['eot'],
-                                                       self.lm.special['user'], self.lm.special['tool']},
-                                                 ban={self.lm.special['tool']},
-                                                 stop_state=fb_state, cancel_event=cancel_event,
-                                                 **self._greedy_args()))
-                fb_rem = (gen['n'] - len(fb_first)) if (fb_first and fb_state.get('exhausted') and gen['n'] > len(fb_first)) else 0
-                return records, base, None, None, None, {'label': 'none', 'backend': 'guard', 'blocked_tool': 'schedule'}, fb_first, fb_rem
-            self._check_cancel(cancel_event)
-            try:
-                result = self.organizer(name, arg)
-            except ValueError as e:
-                raise ToolProtocolError(str(e)) from e
-        else:
-            if not arg:
-                raise ToolProtocolError('search 도구 인자가 비었다')
-            self._check_cancel(cancel_event)
-            q_arg = resolve_followup_query(arg, records)
-            result = self._compress_hits(q_arg, self.search(q_arg, execution['rag_k']), execution)
-            if q_arg != arg:
-                arg = q_arg
-                call = self._encode_call('search', arg)
-                return self._answer_with_tool(records, msg, name, arg, result, call, gen, None, system_text)
-        call = [self.lm.special['tool']] + rest + [self.lm.special['end']]
+        name, arg, result, call = self._execute_auto_call(
+            base, records, msg, execution, gen, cancel_event, allow_schedule_guard=True)
+        if name == '__blocked_schedule__':
+            assisted = self._assist_search(msg, execution, cancel_event, records=records)
+            if assisted:
+                q_arg, hits = assisted
+                return self._answer_with_tool(records, msg, 'search', q_arg, hits,
+                                              self._encode_call('search', q_arg), gen,
+                                              {'backend': 'search-assist', 'label': 'search', 'blocked_tool': 'schedule'},
+                                              system_text)
+            fb_state = {}
+            fb_first = list(self.lm.generate(base, n=1,
+                                             stop={self.lm.special['end'], self.lm.special['eot'],
+                                                   self.lm.special['user'], self.lm.special['tool']},
+                                             ban={self.lm.special['tool']},
+                                             stop_state=fb_state, cancel_event=cancel_event,
+                                             **self._greedy_args()))
+            fb_rem = (gen['n'] - len(fb_first)) if (fb_first and fb_state.get('exhausted') and gen['n'] > len(fb_first)) else 0
+            return records, base, None, None, None, {'label': 'none', 'backend': 'guard', 'blocked_tool': 'schedule'}, fb_first, fb_rem
         return self._answer_with_tool(records, msg, name, arg, result, call, gen, None, system_text)
 
     def _answer_with_tool(self, records, msg, name, arg, result, call, gen, decision, system_text=''):
@@ -610,6 +835,9 @@ class Session:
                 self._result_text(name, result)) + [self.lm.special['end']]
             if len(ids) <= budget:
                 return records, ids, name, arg, result, decision, [], gen['n']
+            records, pruned = self._prune_oldest_search(records)
+            if pruned:
+                continue
             if records:
                 records = records[1:]
                 continue
@@ -623,7 +851,9 @@ class Session:
         ids = self._encode_protocol(records, msg, system_text)
         budget = self.lm.block - n
         while len(ids) > budget and records:
-            records = records[1:]
+            records, pruned = self._prune_oldest_search(records)
+            if not pruned:
+                records = records[1:]
             ids = self._encode_protocol(records, msg, system_text)
         if len(ids) > budget:
             self._budget_error(len(ids), budget, n)
@@ -634,8 +864,7 @@ class Session:
         ids = self._system_ids(system_text)
         for record in records:
             ids += [sp['user']] + tok.encode(record['user']) + [sp['assistant']]
-            tool = record.get('tool')
-            if tool:
+            for tool in self._record_tools(record):
                 ids += self._encode_call(tool['name'], tool.get('arg') or '')
                 ids += [sp['result']] + tok.encode(self._result_text(tool['name'], tool.get('result'))) + [sp['end']]
             ids += tok.encode(record['assistant']) + [sp['eot']]
@@ -647,23 +876,23 @@ class Session:
             ids += self.lm.tok.encode(' ' + arg)
         return ids + [self.lm.special['end']]
 
-    def _protocol_display(self, records, msg, tool, arg, result, system_text=''):
+    def _protocol_display(self, records, msg, tool, arg, result, system_text='', current_tools=None):
         parts = []
         if system_text:
             parts.append('<|system|>' + system_text)
         for record in records:
             parts += ['<|user|>' + record['user'], '<|assistant|>']
-            old_tool = record.get('tool')
-            if old_tool:
+            for old_tool in self._record_tools(record):
                 call = old_tool['name'] + ((' ' + old_tool.get('arg', '')) if old_tool.get('arg') else '')
                 parts += ['<|tool|>' + call + '<|end|>',
                           '<|result|>' + self._result_text(old_tool['name'], old_tool.get('result')) + '<|end|>']
             parts += [record['assistant'] + '<|endoftext|>']
         parts += ['<|user|>' + msg, '<|assistant|>']
-        if tool:
-            call = tool + ((' ' + arg) if arg else '')
+        cur = list(current_tools) if current_tools is not None else ([(tool, arg, result)] if tool else [])
+        for c_tool, c_arg, c_result in cur:
+            call = c_tool + ((' ' + c_arg) if c_arg else '')
             parts += ['<|tool|>' + call + '<|end|>',
-                      '<|result|>' + self._result_text(tool, result) + '<|end|>']
+                      '<|result|>' + self._result_text(c_tool, c_result) + '<|end|>']
         return ''.join(parts)
 
     @staticmethod
@@ -745,7 +974,14 @@ class Session:
             self._check_cancel(cancel_event)
             key = (str(query), int(k))
             if key not in search_cache:
-                search_cache[key] = self.search(query, k)
+                if getattr(self.search, 'has_web', False):
+                    search_cache[key] = self.search(
+                        query, k,
+                        rag_min=execution['rag_min'],
+                        web_enabled=execution.get('web_search', self.web_search),
+                    )
+                else:
+                    search_cache[key] = self.search(query, k)
             return search_cache[key]
 
         if self.router is not None:

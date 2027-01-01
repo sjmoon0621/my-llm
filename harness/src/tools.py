@@ -393,10 +393,29 @@ _SCHEDULE_INTENT = re.compile(
 _SCHEDULE_BLOCK = re.compile(r'톱기사|뉴스.*미리|예측|로또|비밀번호')
 
 
+_FRESH_WEB_CUE = re.compile(
+    r'오늘|어제|최근|요즘|올해|금년|현재|실시간|최신|뉴스|속보|헤드라인|기사'
+    r'|날씨|기온|미세먼지|주가|시세|환율|코스피|나스닥|비트코인'
+    r'|출시|발표|개봉|우승|스코어|순위|이번\s*(?:주|달|해|시즌)'
+    r'|202[6-9](?:\s*년)?'
+)
+_STRONG_WEB_TOPIC = re.compile(
+    r'뉴스|속보|헤드라인|날씨|기온|미세먼지|주가|시세|환율|코스피|나스닥|비트코인'
+)
+
+
+def wants_fresh_web(msg):
+    """최신성·실시간 정보가 필요한 질의면 True (잡담·미래예측·clock/calc 질의 제외)."""
+    text = (msg or '').strip()
+    if not text or _NON_SEARCH_CHAT.search(text) or route(text) is not None:
+        return False
+    return bool(_FRESH_WEB_CUE.search(text))
+
+
 def wants_search(msg):
     if _NON_SEARCH_CHAT.search(msg or ''):
         return False
-    return bool(QUESTION_CUE.search(msg))
+    return bool(QUESTION_CUE.search(msg) or _STRONG_WEB_TOPIC.search(msg))
 
 
 def looks_like_schedule_request(msg):

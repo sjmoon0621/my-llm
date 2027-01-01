@@ -38,7 +38,7 @@ import torch
 import _paths                                    # noqa: F401
 from bm25 import query_terms, terms_of
 from index import top_passages
-from tools import homonym_penalty, is_overview_query
+from tools import compress_passage, homonym_penalty, is_overview_query, wants_fresh_web
 
 RRF_K = 60
 DEPTH = 100
@@ -468,16 +468,116 @@ class CrossRerank:
         return out
 
 
+class HybridWebSearch:
+    """로컬 검색기(CrossRerank/Hybrid/Search)와 WebSearch를 결합한다.
+
+    - 최신성 질의(wants_fresh_web) 또는 로컬 검색기 부재 → WebSearch 직행
+    - 일반 지식 질의 → 로컬 우선 조회, 관련성 미달 + web_enabled면 WebSearch 폴백
+    - 웹 결과는 가능하면 로컬 CrossRerank._score로 재정렬하고 총 max_total_chars 이내로 압축한다.
+    """
+    has_web = True
+
+    def __init__(self, local=None, web=None, web_enabled=True, max_total_chars=1000, rag_min_default=20.0):
+        self.local = local
+        self.web = web
+        self.web_enabled = bool(web_enabled)
+        self.max_total_chars = int(max_total_chars)
+        self.rag_min_default = float(rag_min_default)
+        self._last_source = 'local'
+
+    def _local_relevant(self, hits, rag_min):
+        if not hits:
+            return False
+        if self.local is not None and callable(getattr(self.local, 'is_relevant', None)):
+            return bool(self.local.is_relevant(hits, rag_min))
+        return float(hits[0][2]) >= float(rag_min)
+
+    def _rerank_and_compress_web(self, q, hits, k):
+        if not hits:
+            return []
+        ranked = list(hits)
+        scorer = getattr(self.local, '_score', None) if self.local is not None else None
+        if callable(scorer):
+            try:
+                scores = scorer(q, [(t, x) for t, x, _ in ranked])
+                if len(scores) == len(ranked):
+                    ranked = [(t, x, float(s)) for (t, x, _), s in zip(ranked, scores)]
+                    ranked.sort(key=lambda r: -r[2])
+            except Exception:
+                pass
+        picked = [(str(t), str(x), float(s)) for t, x, s in ranked[:max(1, int(k))]]
+        total_chars = sum(len(t) + len(x) for t, x, _ in picked)
+        if total_chars > self.max_total_chars:
+            picked = [(t, compress_passage(q, x, keep=2), s) for t, x, s in picked]
+            total_chars = sum(len(t) + len(x) for t, x, _ in picked)
+        if total_chars > self.max_total_chars:
+            title_sum = sum(len(t) for t, _, _ in picked)
+            rem_budget = max(0, self.max_total_chars - title_sum)
+            per_hit = rem_budget // len(picked)
+            extra = rem_budget % len(picked)
+            out = []
+            for idx, (t, x, s) in enumerate(picked):
+                allow = per_hit + (1 if idx < extra else 0)
+                out.append((t, x[:allow].rstrip(), s))
+            picked = out
+        return picked
+
+    def __call__(self, q, k=3, rag_min=None, web_enabled=None):
+        use_web = self.web_enabled if web_enabled is None else bool(web_enabled)
+        threshold = self.rag_min_default if rag_min is None else float(rag_min)
+        k = max(1, int(k))
+        if use_web and self.web is not None and (self.local is None or wants_fresh_web(q)):
+            raw_web = self.web(q, max(k * 2, 5))
+            web_hits = self._rerank_and_compress_web(q, raw_web, k)
+            if web_hits:
+                self._last_source = 'web'
+                return web_hits
+            if self.local is None:
+                self._last_source = 'web'
+                return []
+        if self.local is not None:
+            local_hits = self.local(q, k)
+            self._last_source = 'local'
+            if self._local_relevant(local_hits, threshold) or not use_web or self.web is None:
+                return local_hits
+            raw_web = self.web(q, max(k * 2, 5))
+            web_hits = self._rerank_and_compress_web(q, raw_web, k)
+            if web_hits:
+                self._last_source = 'web'
+                return web_hits
+            return local_hits
+        return []
+
+    def is_relevant(self, hits, rag_min):
+        if self._last_source == 'web':
+            if self.web is not None and callable(getattr(self.web, 'is_relevant', None)):
+                return bool(self.web.is_relevant(hits, rag_min))
+            return bool(hits)
+        return self._local_relevant(hits, rag_min)
+
+    def close(self):
+        if self.local is not None and hasattr(self.local, 'close'):
+            self.local.close()
+        if self.web is not None and hasattr(self.web, 'close'):
+            self.web.close()
+
+
 def build_retriever(search, use_rerank=True, emb_ckpt=None, emb_vecs=None, emb_device='cpu',
-                    rerank_ckpt=None, rerank_device='cpu'):
-    """가능한 최상위 검색기(CrossRerank → Hybrid → BM25)와 이름표를 돌려준다."""
-    if search is None:
-        return None, 'off'
-    if not hybrid_available(search, ckpt=emb_ckpt, vecs=emb_vecs):
-        return search, 'bm25'
-    hy = Hybrid(search, encoder=(Encoder(emb_ckpt or resolve_hybrid_assets(search)[1], device=emb_device)
-                                 if emb_device != 'cpu' or emb_ckpt else None),
-                vecs=emb_vecs)
-    if use_rerank and rerank_available(rerank_ckpt):
-        return CrossRerank(hy, ckpt=rerank_ckpt, device=rerank_device), 'hybrid+rerank'
-    return hy, 'hybrid'
+                    rerank_ckpt=None, rerank_device='cpu', web_search=None, enable_web=False):
+    """가능한 최상위 검색기(CrossRerank → Hybrid → BM25, 선택적 HybridWebSearch 래핑)와 이름표를 돌려준다."""
+    local, label = None, 'off'
+    if search is not None:
+        if not hybrid_available(search, ckpt=emb_ckpt, vecs=emb_vecs):
+            local, label = search, 'bm25'
+        else:
+            hy = Hybrid(search, encoder=(Encoder(emb_ckpt or resolve_hybrid_assets(search)[1], device=emb_device)
+                                         if emb_device != 'cpu' or emb_ckpt else None),
+                        vecs=emb_vecs)
+            if use_rerank and rerank_available(rerank_ckpt):
+                local, label = CrossRerank(hy, ckpt=rerank_ckpt, device=rerank_device), 'hybrid+rerank'
+            else:
+                local, label = hy, 'hybrid'
+    if enable_web or web_search is not None:
+        wrapped = HybridWebSearch(local, web=web_search, web_enabled=bool(enable_web))
+        return wrapped, (label if local is not None else 'web')
+    return local, label
