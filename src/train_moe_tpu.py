@@ -9,7 +9,7 @@
       --run /tmp/run_moe_32e_tpu --copy-logs-dir /kaggle/working \
       --hf-data-repo sjmoon21/corpus-v7-20b --hf-cache-dir /tmp/corpus_v7_hf --keep-hf-shards 2 \
       --hf-sync-repo sjmoon21/moe-32e-cpt-ckpts --auto-resume-hf \
-      --block-size 2048 --per-chip-bs 1 --grad-accum 16 --capacity-factor 1.25 --capacity-group-size 512 --ce-chunk-size 512 --skip-init-eval --grad-ckpt --save-dtype bf16 \
+      --block-size 2048 --per-chip-bs 1 --grad-accum 16 --capacity-factor 1.25 --capacity-group-size 512 --ce-chunk-size 0 --skip-init-eval --grad-ckpt --save-dtype bf16 \
       --total-tokens 20000000000 --lr 1.5e-4 --min-lr 1.5e-5 --warmup 1000 --re-warmup 50 \
       --decay-frac 0.15 --decay-shape 1-sqrt --max-minutes 490
 
@@ -106,7 +106,8 @@ def _chunked_ce_and_zloss(head, hidden, targets, chunk_size, z_loss_coef=0.0,
         if use_z:
             ce_tot, z_tot = _chunk_sum(hidden, targets)
             return ce_tot / valid, z_tot / valid
-        return _chunk_sum(hidden, targets) / valid
+        lg = head(hidden).float()
+        return F.cross_entropy(lg.reshape(-1, lg.size(-1)), targets.reshape(-1))
 
     ce_tot = None
     z_tot = None
@@ -129,7 +130,7 @@ def _chunked_ce_and_zloss(head, hidden, targets, chunk_size, z_loss_coef=0.0,
     return ce_tot / valid
 
 
-def forward_moe_tpu(model, idx, targets=None, use_ckpt=False, ckpt_fn=None, ce_chunk_size=512):
+def forward_moe_tpu(model, idx, targets=None, use_ckpt=False, ckpt_fn=None, ce_chunk_size=0):
     """XLA-안전 GPTv2MoE 순전파 (그래프 내부 .item()/float() 호출 0회, 청크 CE + reentrant grad_ckpt)."""
     B, T = idx.shape
     x = model.tok_emb(idx)
@@ -404,8 +405,8 @@ def parse_args():
     p.add_argument('--bias-gamma', type=float, default=1e-3)
     p.add_argument('--capacity-factor', type=float, default=1.25)
     p.add_argument('--capacity-group-size', type=int, default=512)
-    p.add_argument('--ce-chunk-size', type=int, default=512,
-                   help='청크 단위 체크포인트 CE 길이 (0=전체 시퀀스, TPU HBM 피크 절감)')
+    p.add_argument('--ce-chunk-size', type=int, default=0,
+                   help='청크 단위 체크포인트 CE 길이 (0=비활성화/기본, >0이면 청크 체크포인트)')
     p.add_argument('--z-loss', type=float, default=0.0)
     p.add_argument('--dropout', type=float, default=0.0)
 
@@ -653,12 +654,32 @@ def main():
         except Exception:
             return ''
 
+    def host_mem_str():
+        if not os.path.exists('/proc/meminfo'):
+            return ''
+        try:
+            info = {}
+            with open('/proc/meminfo', encoding='utf-8') as mf:
+                for line in mf:
+                    parts = line.split(':')
+                    if len(parts) == 2:
+                        val = parts[1].strip().split()
+                        if val:
+                            info[parts[0].strip()] = int(val[0])
+            total_kb = info.get('MemTotal', 0)
+            avail_kb = info.get('MemAvailable', 0)
+            if total_kb > 0:
+                return f' RAM_avail={avail_kb/1048576:.1f}/{total_kb/1048576:.1f}G'
+        except Exception:
+            pass
+        return ''
+
     model.z_loss = float(args.z_loss)
     model.set_static_capacity(True, args.capacity_factor, args.capacity_group_size)
     patch_model_for_tpu(model)
     n_sharded = move_and_shard_model_spmd(model, device, xs, mesh, world, xla_sync=xla_sync)
     if xm is not None:
-        say(f'[hbm-init] after_model_shard{mem_str()}')
+        say(f'[hbm-init] after_model_shard{mem_str()}{host_mem_str()}')
 
     pb = model.param_breakdown()
 
@@ -749,11 +770,8 @@ def main():
     n_opt_sharded = init_and_shard_adamw_spmd(opt, xs, mesh, world)
     if xla_sync is not None:
         xla_sync()
-    n_grad_sharded = init_and_shard_grads_spmd(model, xs, mesh, world)
-    if xla_sync is not None:
-        xla_sync()
     if xm is not None:
-        say(f'[hbm-init] after_opt_and_grad_shard{mem_str()}')
+        say(f'[hbm-init] after_opt_shard{mem_str()}{host_mem_str()}')
 
     dev_type = 'cpu' if args.cpu else 'xla'
     compiles = (lambda: (met.metric_data('CompileTime') or [0])[0]) if met is not None else (lambda: 0)
@@ -857,7 +875,7 @@ def main():
         sync_logs_dir()
         return sd_cpu
 
-    say(f'# {time.strftime("%Y-%m-%d %H:%M")} | {args.run} | dev={dev_type}×{world} (sharded={n_sharded}, opt_sharded={n_opt_sharded}, grad_sharded={n_grad_sharded}) | '
+    say(f'# {time.strftime("%Y-%m-%d %H:%M")} | {args.run} | dev={dev_type}×{world} (sharded={n_sharded}, opt_sharded={n_opt_sharded}) | '
         f'train={pb["total_params"]/1e6:.2f}M infer={pb["infer_total_params"]/1e6:.2f}M active={pb["active_params"]/1e6:.2f}M | '
         f'{B_micro}×{args.grad_accum}×T{args.block_size}={tok_per_step:,} tok/st | steps={start_step}->{total_steps} | '
         f'CF={args.capacity_factor} S={args.capacity_group_size} ce_chunk={args.ce_chunk_size} WSD warmup={args.warmup} decay@{decay_start} ({args.decay_shape})')
@@ -894,12 +912,12 @@ def main():
         for pg in opt.param_groups:
             pg['lr'] = lr_now
 
-        # init_and_shard_grads_spmd 및 직전 스텝 말미 zero_grads_spmd + xla_sync()로 이미 0이므로
-        # 여기서 중복 zero를 부르지 않아 micro-batch 0과 1~N-1을 단일 XLA 그래프로 유지한다.
+        opt.zero_grad(set_to_none=True)
         mb_ce = []
         mb_mtp = []
+        t_step0 = time.time() if step == start_step else 0.0
 
-        for _ in range(args.grad_accum):
+        for mb_idx in range(args.grad_accum):
             xb_c, yb_c = stream.next_batch(B_micro)
             xb, yb = put_batch(xb_c, yb_c)
             with torch.autocast(dev_type, dtype=torch.bfloat16):
@@ -912,12 +930,20 @@ def main():
             mb_mtp.append(st['mtp'])
             if xla_sync is not None and args.grad_accum > 1:
                 xla_sync()
+            if step == start_step and mb_idx in (0, 1, args.grad_accum - 1):
+                say(f'[step0] mb={mb_idx}/{args.grad_accum - 1} done ({time.time() - t_step0:.1f}s){mem_str()}{host_mem_str()}')
+                if mb_idx in (0, 1):
+                    sync_logs_dir()
 
         step_ce = torch.stack(mb_ce).mean()
         step_mtp = torch.stack(mb_mtp).mean()
 
         # XLA에서 foreach=True는 임시 텐서/그래프 폭발을 유발할 수 있어 foreach=False로 고정
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, foreach=False)
+        if xla_sync is not None:
+            xla_sync()
+        if step == start_step:
+            say(f'[step0] clip done ({time.time() - t_step0:.1f}s){mem_str()}{host_mem_str()}')
         opt.step()
 
         # Aux-Loss-Free 동적 바이어스 갱신 / Decay 구간 b -> 0 선형 Cooldown
@@ -927,9 +953,12 @@ def main():
             rem = total_steps - step
             model.decay_expert_biases((rem - 1) / rem)
 
-        zero_grads_spmd(model)
+        opt.zero_grad(set_to_none=True)
         if xla_sync is not None:
             xla_sync()
+        if step == start_step:
+            say(f'[step0] opt.step done ({time.time() - t_step0:.1f}s){mem_str()}{host_mem_str()}')
+            sync_logs_dir()
 
         ce_acc.append(step_ce)
         mtp_acc.append(step_mtp)

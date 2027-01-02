@@ -90,6 +90,7 @@
 | `v5` | 기존 ScatterAdd / 전역 `131K cumsum` | Step 0 `eval` 컴파일 | 57.7분 호스트 RAM `SIGKILL` | XLA 컴파일 폭발 |
 | `v7` | GShard 소그룹 `einsum` (`S=512, CF=1.25`), `bs=2×ga=8` | **Step 1 완주 (2.8분)** → Step 2 실패 | 필요 **`4.87G`** / 여유 **`4.01G`** (`-0.86G`) | Step 1 끝 AdamW 할당 + `set_to_none` 불일치 |
 | `v9` | `bs=1×ga=16`, AdamW 사전 샤딩(`opt_sharded=436`), `set_to_none=True` 통일 | `xla×8` 할당(`328s`) → Step 1 첫 `xla_sync()` 실패 | 필요 **`4.67G`** / 여유 **`4.41G`** (**`-0.26G`**) | 메모리 여유 `+0.40G` · 프로그램 `-0.20G` (`+0.60G` 진전), 단 AdamW 사전 할당으로 OOM을 Step 1 내부에서 조기 감지 |
+| `v10` | `move_and_shard_model_spmd` + `ce_chunk=512`(8×`ckpt_fn`) + `grad_sharded=218` + `zero_grads_spmd` | 초기화 `137.7s` 통과 → Step 0 `43.0분` 무출력 | **`SIGKILL (-9)`** (`2,720.2s`, 호스트 RAM OOM) | `ce_chunk=512` 8중 `ckpt_fn` + `grad_sharded` HLO 그래프 폭발 |
 
 ### `v10` 3대 근본 수정 (`src/train_moe_tpu.py`, `colab/kaggle_moe_400m_tpu/build_nb.py`)
 1. **Chunked Checkpointed Cross-Entropy (`--ce-chunk-size 512`)**: `(B, 2048, 32768)` float32 logits 및 MTP `(B, 2047, 32768)` logits를 동시에 잡지 않고 `512` 토큰 청크 단위로 `reduction='sum'` + `use_reentrant=True` 체크포인팅 계산 후 전체 유효 토큰 수로 정확 정규화(피크 logits/backward 메모리 약 4배 절감).
@@ -118,3 +119,14 @@
 - **`move_and_shard_model_spmd` `tie_emb=True` 보존**: 이동 전 `tied` 여부를 기록해 `head` 개별 이동을 생략하고 `model.head.weight = model.tok_emb.weight`로 재연결.
 - **`train_state.json` 동기화 범위 한정 + 엄격 JSON**: 로컬 `train_state.json`은 `latest_weights.pt`·`final.pt` 저장 시에만 갱신하고, 원격 HF `train_state.json` 업로드는 `latest_weights.pt` 업로드 성공(`uploaded=True`) 시에만 수행(실패 시 스큐 방지 생략 경고, 종료부도 동일 규칙)한다. 비유한 값(`inf`/`-inf`/`nan`)은 `None` 변환 + `allow_nan=False` 적용.
 - **실측 보류 항목(HIGH #1)**: `AdamW(capturable=False)` Python-float 스칼라 재컴파일 여부는 실제 Kaggle TPU v5e-8 `v10` 첫 실행의 Step 1→4 `cmp=` 증가 여부로 판별한다.
+
+### `v10` 실측 원인 확정 및 `v11` 수정 (`2027-01-02`)
+- **수치 대조 결과:** `v9`는 컴파일이 **178초(2.96분)** 만에 끝났고, `model.to(device)`로 비샤딩 전체 모델(`8.62G`)을 칩마다 올린 탓에 `8.62G + 2.16G(AdamW) + 0.81G(런타임) = 11.59G`를 사용해 `4.41G`만 남았다(`4.67G` 필요 대비 `-0.26G`).
+- `v10`에서 `move_and_shard_model_spmd`만으로도 모델이 `8.62G → 1.08G`(**`+7.54G`** 확보, `10.1초` 통과)되어 `v9` 원래 그래프(`4.67G` 필요 vs `~11.95G` 여유)만으로 충분했으나, 추가된 `ce_chunk=512` 8중 `ckpt_fn` 언롤링(`tie_emb=True` `tok_emb/head` 10갈래 역전파) + `grad_sharded=218`/`zero_grads_spmd`가 컴파일을 43분 호스트 RAM `SIGKILL`로 폭발시켰다.
+- **`v11` 수정 (`src/train_moe_tpu.py`, `colab/kaggle_moe_400m_tpu/build_nb.py`):**
+  1. **`--ce-chunk-size 0` 기본 비활성화** (`v9`의 직접 CE 그래프 복귀 — `use_z=False` fast-path 포함).
+  2. **`init_and_shard_grads_spmd` / `zero_grads_spmd` 제거 → `opt.zero_grad(set_to_none=True)` 복귀** (`v7`·`v9` 검증 경로).
+  3. **`move_and_shard_model_spmd` + `init_and_shard_adamw_spmd` 유지** (`+7.54G` 핵심 HBM 절감).
+  4. **`clip_grad_norm_(foreach=False)` 직후 `xla_sync()` 분리**로 `clip`과 `opt.step()` 컴파일 그래프 분할.
+  5. **Step 0 구간 타임스탬프 + `/proc/meminfo` 호스트 RAM 로그** (`after_model_shard`, `after_opt_shard`, `mb=0/1/15`, `clip`, `opt.step`) 추가.
+  6. **프로브 없이 바로 `--max-minutes 490` 본 런**으로 `moe-400m-tpu.ipynb` 재생성 (`dry-run` 검증 통과).
